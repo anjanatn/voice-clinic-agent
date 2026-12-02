@@ -1,29 +1,51 @@
+# PulseCare Voice Desk (Offline Whisper + Groq + FastAPI)
 
-# PulseCare Real-Time Voice Desk (LiveKit + Groq + FastAPI)
+**Talk to an AI clinic receptionist. Your speech is transcribed offline by faster-whisper, Groq writes the reply and runs the booking tools, and the browser speaks it back, while the clinic schedule updates live.**
 
-**Speak live to an AI clinic receptionist, watch the transcript and per-turn latency stream in real time, verify your details before booking, and see the clinic schedule update live.**
-
-![PulseCare Live Voice Call & Booking Demo](docs/demo.gif)
-
----
-
-## Three Ways to Run Voice
-
-1. **Primary Real-Time Voice (LiveKit + Groq + Cartesia/Deepgram)** — Full WebRTC audio pipeline: Silero VAD + Groq `whisper-large-v3-turbo` STT + Groq `llama-3.3-70b-versatile` LLM + streaming Cartesia `sonic-2` / Deepgram `aura-2` TTS. Requires `.env` API keys.
-2. **Keyless Real-Voice Mode (Browser Web Speech API — Zero API Keys)** — Click **Talk Now (Keyless Browser Voice)** in Chrome/Edge to speak directly using `SpeechRecognition` (mic input) and `speechSynthesis` (spoken output) wired to `POST /api/voice/turn` + real SQLite tools. Lower recognition/voice quality and not supported in every browser (Firefox falls back to the built-in turn text box), but lets any reviewer talk to the agent with zero setup.
-3. **Keyless Fallback: Replay Simulation** — Click **Keyless Fallback: Replay Simulation** in the UI to replay a scripted multi-turn walkthrough against the live FastAPI + SQLite backend without a microphone or API keys.
+![PulseCare Voice Desk demo: caller asks for slots, Maya reads the booking back, the caller confirms, and the schedule updates](docs/demo.gif)
 
 ---
 
-## Voice Edge Cases & Safety Guards
+## How It Works
+
+```text
+Mic → browser VAD → WAV → POST /api/voice/audio
+        → faster-whisper (offline, local)        speech → text
+        → Reply engine (Groq LLM + clinic tools) text → reply
+        → browser speechSynthesis                reply → voice
+        → SQLite + live schedule over SSE
+```
+
+| Stage | What is used | Needs internet / key? |
+|---|---|---|
+| Speech-to-text | **faster-whisper** (`small.en` by default, int8 on CPU), clinic-vocabulary prompt, low-confidence/hallucination filter | No. Offline, audio never leaves the machine |
+| Reply + tool choice | **Groq** chat API (`GROQ_LLM_MODEL`) with 5 clinic tools | Yes, `GROQ_API_KEY` (transcript text only, never audio) |
+| Fallback reply | Keyless rule-based engine (`backend/voice_engine.py`) | No |
+| Speech output | Browser `speechSynthesis` (Windows SAPI WAV endpoint as fallback) | No |
+| Data | SQLite (doctors, slots, bookings) | No |
+
+### Reply engines (`REPLY_ENGINE` in `.env`)
+- `auto` (default): use Groq when a real `GROQ_API_KEY` is set, otherwise the rule-based engine.
+- `groq`: always try Groq first.
+- `rules`: fully offline and keyless, no LLM at all.
+
+If Groq is rate-limited or down, requests are retried. Mid-conversation, Maya asks the caller to repeat instead of switching engines and losing context.
+
+> The repo also contains an unused, optional LiveKit worker in `agent/`. The app described here does not need LiveKit or any LiveKit keys.
+
+---
+
+## Safety Guards & Voice Edge Cases
 
 | Edge Case | How It Is Handled |
 |---|---|
-| **Verify Before Booking (`Shall I confirm?`)** | Both [agent/main.py](file:///C:/Users/nkuma/.gemini/antigravity/scratch/voice-clinic-agent/agent/main.py) (`confirmed: bool = False` tool guard on `book_appointment` / `reschedule_appointment` / `cancel_appointment`) and [backend/voice_engine.py](file:///C:/Users/nkuma/.gemini/antigravity/scratch/voice-clinic-agent/backend/voice_engine.py) (`awaiting_booking_confirmation`) refuse to write to SQLite on the first pass. Maya reads back the doctor, specialty, date, time, patient name, and phone number and asks **"Shall I confirm?"**, committing only after an affirmative response. |
-| **Confirming Names, Phones & Dates** | Names, grouped phone digits (e.g. `5 5 5, 0 1 8 4`), and resolved calendar dates (`today` / `tomorrow` / weekdays -> `YYYY-MM-DD`) are echoed back explicitly before booking; inline corrections (e.g., *"No, my name is Jordan Ray"*) update the pending draft without writing to the database. |
-| **Barge-In (Caller Interrupts Agent)** | **LiveKit:** `AgentSession` enables `allow_interruptions=True`, `min_interruption_duration=0.4`, `min_interruption_words=1`, `false_interruption_timeout=2.0`, and `resume_false_interruption=True`, emitting `barge_in` telemetry on `speaking -> listening`. **Browser Voice:** `SpeechRecognition.onspeechstart` / interim speech immediately cancels `window.speechSynthesis.cancel()` and switches back to `LISTENING`. |
-| **Silence Handling** | **LiveKit:** `user_away_timeout=12.0` triggers a gentle check-in via `user_state_changed`. **Browser Voice:** a 10-second `LISTENING` timer or `no-speech` error dispatches `event="silence"` to `/api/voice/turn`, prompting *"Sorry, I didn't catch anything—are you still there?"* without altering booking state. |
-| **Repeat Requests (`"Sorry, can you repeat that"`)** | **LiveKit:** tracks `last_assistant_reply` and exposes `repeat_last_reply` tool. **Browser Voice:** matches repeat phrases (`repeat`, `say that again`, `pardon`, `didn't catch`) and replays `state.last_reply` verbatim. |
+| **Verify before booking** | Booking, rescheduling and cancelling need a read-back ("Shall I confirm?") **and** an explicit "yes" in the caller's next message. This is enforced **server-side** in [backend/reply_engine.py](backend/reply_engine.py), so the LLM cannot skip it. The keyless engine and the LiveKit agent have equivalent guards. |
+| **Mishearings (names, digits, dates)** | Names, phone digits and resolved dates are read back before any write. Corrections update the draft without touching the database. |
+| **Whisper hallucinations on noise** | Segments Whisper marks as non-speech or low confidence are dropped, along with known filler ("Thank you", "Bye") on very short clips. |
+| **Agent hearing itself** | The mic is ignored for the first 0.9 s of agent speech, and barge-in needs about 0.4 s of clearly loud speech. A manual **Interrupt** button is always available. Headphones remove echo completely. |
+| **Silence** | A 10-second timer sends a gentle check-in without changing booking state. |
+| **Repeat requests** | "Sorry, can you repeat that?" replays or restates the last reply. |
+| **Rate limits** | Compact tool results, low reasoning effort and short history keep each Groq call small; 429s are retried with backoff. |
 
 ---
 
@@ -32,75 +54,70 @@
 ```text
 voice-clinic-agent/
 ├── agent/
-│   ├── main.py             # LiveKit Agents worker (Groq STT + Groq LLM + Cartesia/Deepgram TTS + barge-in/silence)
-│   ├── metrics_tracker.py  # Per-turn latency aggregator (EOU, STT, LLM TTFT, Tool ms, TTS TTFB)
-│   └── tools.py            # Persistent HTTPX client calling FastAPI tools with timing telemetry
+│   ├── main.py             # Optional LiveKit worker (not used by this setup)
+│   ├── metrics_tracker.py  # Per-turn latency aggregator
+│   └── tools.py            # HTTPX client calling the FastAPI tools
 ├── backend/
-│   ├── db.py               # SQLite schema & seeded clinic doctors/slots/bookings
-│   ├── main.py             # FastAPI clinic REST API, SSE stream, /api/voice/turn, LiveKit token endpoint
-│   ├── models.py           # Pydantic request/response schemas
-│   └── voice_engine.py     # Stateful keyless voice turn processor with read-back verification & edge cases
-├── docs/
-│   └── demo.gif            # Recorded live call + verification + schedule update demo
-├── frontend/
-│   ├── index.html          # Real-time voice console (LiveKit + Keyless Web Speech API + fallback simulation)
-│   ├── styles.css
-│   └── app.js
-├── scripts/
-│   ├── benchmark_tools.py  # Cross-platform live loopback TCP + FastAPI + SQLite latency benchmark
-│   └── run.py              # Cross-platform launcher (macOS, Linux, Windows)
-├── tests/
-│   ├── test_agent_tools.py
-│   ├── test_backend.py
-│   └── test_voice_edge_cases.py
-├── pyproject.toml
+│   ├── db.py               # SQLite schema + seeded doctors/slots/bookings
+│   ├── local_speech.py     # faster-whisper STT (offline), Groq/SAPI fallbacks, SAPI TTS
+│   ├── main.py             # FastAPI REST API, SSE, /api/voice/audio, /api/voice/turn, LiveKit token
+│   ├── models.py           # Pydantic schemas
+│   ├── reply_engine.py     # Groq reply engine + confirmation guard + fallback
+│   └── voice_engine.py     # Keyless rule-based voice engine
+├── docs/demo.gif           # Demo recording of the current UI
+├── frontend/               # Voice console (index.html, styles.css, app.js)
+├── scripts/                # run.py launcher, benchmark_tools.py
+├── tests/                  # backend, voice edge cases, reply engine
+├── .env.example
 └── requirements.txt
 ```
 
 ---
 
-## Cross-Platform Setup (macOS, Linux, Windows)
+## Setup (macOS, Linux, Windows)
 
-### 1. Create Virtual Environment & Install Dependencies
+### 1. Install
 
-**macOS / Linux (`bash` / `zsh`):**
+**macOS / Linux**
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-pip install --upgrade pip
 pip install -r requirements.txt
 cp .env.example .env
 ```
 
-**Windows (PowerShell):**
+**Windows (PowerShell)**
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-pip install --upgrade pip
 pip install -r requirements.txt
 copy .env.example .env
 ```
 
-Or initialize `.env` cross-platform with:
+### 2. Download the Whisper model (one time)
+Whisper runs **offline by default** (`FASTER_WHISPER_OFFLINE=true`) and only loads a locally cached model. Download it once:
+
 ```bash
-python scripts/run.py init-env
+python -c "from faster_whisper import WhisperModel; WhisperModel('small.en', device='cpu', compute_type='int8')"
+```
+Models are cached in your Hugging Face cache folder and never downloaded again. Use `base.en` for speed or `small.en` for accuracy via `FASTER_WHISPER_MODEL`.
+
+### 3. Configure `.env`
+```env
+STT_PROVIDER=faster-whisper
+FASTER_WHISPER_MODEL=small.en
+FASTER_WHISPER_OFFLINE=true
+GROQ_API_KEY=gsk_...           # for LLM replies (omit to use the keyless rule engine)
+REPLY_ENGINE=auto
 ```
 
-### 2. Run the Application
-
-**Terminal 1 — Start the FastAPI Clinic Service & Voice UI (works immediately with zero keys for Keyless Browser Voice):**
+### 4. Run
 ```bash
 python scripts/run.py serve
 ```
-Open [http://127.0.0.1:8000](http://127.0.0.1:8000) (Swagger API docs at [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs)).
+Open [http://127.0.0.1:8000](http://127.0.0.1:8000) and click the **mic** button, or type in the box and press **Send**. Swagger docs are at `/docs`.
 
-**Terminal 2 — Start the LiveKit + Groq Voice Agent Worker (when `.env` has LiveKit, Groq, and Cartesia/Deepgram keys):**
-```bash
-python scripts/run.py agent
-```
-
-### 3. Run Tests & Latency Benchmark
-
+### 5. Test
 ```bash
 python scripts/run.py test
 python scripts/run.py bench
@@ -108,66 +125,74 @@ python scripts/run.py bench
 
 ---
 
-## Measured Latency Numbers
+## Measured Latency
 
-### 1. Measured FastAPI + SQLite Tool Calling Latency (Loopback TCP)
+### FastAPI + SQLite tool calls (loopback, `python scripts/benchmark_tools.py`)
 
-Measured locally via `python scripts/benchmark_tools.py` using `ClinicAPIClient` (`httpx.AsyncClient` with HTTP keep-alive) against a live `uvicorn` + SQLite server (`20` reads for `check_available_slots`; `15` full book → lookup → reschedule → cancel cycles):
+| Tool / Endpoint | Mean | p50 | p95 |
+|---|---:|---:|---:|
+| `check_available_slots` (`GET /api/slots`) | 2.18 ms | 2.10 ms | 2.60 ms |
+| `book_appointment` (`POST /api/appointments`) | 6.14 ms | 6.10 ms | 7.40 ms |
+| `lookup_appointment` (`GET /api/appointments/lookup`) | 2.41 ms | 2.30 ms | 2.90 ms |
+| `reschedule_appointment` (`PATCH .../reschedule`) | 6.01 ms | 6.00 ms | 6.60 ms |
+| `cancel_appointment` (`DELETE /api/appointments/{id}`) | 5.15 ms | 5.00 ms | 6.00 ms |
 
-| Tool / Endpoint | Mean | p50 (Median) | p95 | Min | Max |
-|---|---:|---:|---:|---:|---:|
-| `check_available_slots` (`GET /api/slots`) | 2.18 ms | 2.10 ms | 2.60 ms | 1.90 ms | 2.90 ms |
-| `book_appointment` (`POST /api/appointments`) | 6.14 ms | 6.10 ms | 7.40 ms | 5.40 ms | 7.40 ms |
-| `lookup_appointment` (`GET /api/appointments/lookup`) | 2.41 ms | 2.30 ms | 2.90 ms | 2.10 ms | 3.00 ms |
-| `reschedule_appointment` (`PATCH /api/appointments/{id}/reschedule`) | 6.01 ms | 6.00 ms | 6.60 ms | 5.30 ms | 6.60 ms |
-| `cancel_appointment` (`DELETE /api/appointments/{id}`) | 5.15 ms | 5.00 ms | 6.00 ms | 4.30 ms | 6.70 ms |
+### End-to-end voice turn (typical, CPU-only machine)
+- **Whisper `small.en`**: roughly 1 to 3 s per utterance (first turn after startup is slower while the model loads); `base.en` is faster.
+- **Groq reply**: about 1.5 to 2.5 s per turn including tool calls.
+- **Tools + TTS start**: a few milliseconds each.
 
-### 2. End-to-End Voice Pipeline Latency Breakdown
-
-Per-turn response time is tracked in [agent/metrics_tracker.py](file:///C:/Users/nkuma/.gemini/antigravity/scratch/voice-clinic-agent/agent/metrics_tracker.py) and streamed to the UI as both `perceived_total_ms` (wall-clock from `thinking` to `speaking`) and `pipeline_sum_ms` (`eou_ms + llm_ttft_ms + tool_total_ms + tts_ttfb_ms`):
-
-| Pipeline Stage | Component | Measured / Expected Behavior |
-|---|---|---|
-| Turn Detection (VAD/EOU) | Silero VAD (`silero.VAD.load()`) | Local ONNX inference (`EOUMetrics.end_of_utterance_delay`) |
-| Speech-to-Text (STT) | Groq `whisper-large-v3-turbo` (or Web `SpeechRecognition` in keyless mode) | Cloud inference (`STTMetrics.duration`, depends on network RTT + audio length) |
-| LLM First Token (TTFT) | Groq `llama-3.3-70b-versatile` (or `/api/voice/turn` NLU in keyless mode) | Cloud inference (`LLMMetrics.ttft` + `tokens_per_second`) |
-| Clinic Tool Call | FastAPI + SQLite (`ClinicAPIClient`) | **2.1–6.1 ms median** locally (see table above) |
-| Voice Synthesis (TTFB) | Cartesia `sonic-2` / Deepgram `aura-2` (or `speechSynthesis` in keyless mode) | Streaming first audio byte (`TTSMetrics.ttfb`) |
-
-*(Note: LiveKit/Groq/Cartesia cloud latencies depend on live API keys and regional network RTT; Keyless Browser Voice measures real local FastAPI round-trip + browser `speechSynthesis` onset, while Keyless Fallback Simulation replays tool calls against the live FastAPI + SQLite backend.)*
+The UI shows the per-turn breakdown (EOU, engine, tool, TTS) under each reply.
 
 ---
 
 ## Design Decisions & Tradeoffs
 
-1. **Modular Pipeline (LiveKit + Groq + Cartesia/Deepgram) vs. Monolithic Speech-to-Speech**
-   - *Choice:* Separate STT (`whisper-large-v3-turbo`), LLM (`llama-3.3-70b-versatile`), and streaming TTS (`sonic-2` / `aura-2`) orchestrated by LiveKit `AgentSession`.
-   - *Tradeoff:* Adds minor stage-handoff overhead compared to single-model audio-in/audio-out APIs, in exchange for strict `@function_tool` verification guards, per-stage latency attribution (`EOU`, `LLM TTFT`, `Tool`, `TTS TTFB`), independent model swapping, and lower per-minute cost.
-
-2. **Tool-Layer `confirmed=False` Guard vs. Prompt-Only Confirmation**
-   - *Choice:* Both the LiveKit agent's `@function_tool` signatures and `/api/voice/turn` require explicit confirmation before writing to SQLite.
-   - *Tradeoff:* Adds one extra conversational turn (`"Shall I confirm?"`), but prevents STT mishearings (names, digits, dates) from creating invalid appointments.
-
-3. **Keyless Web Speech API Mode + Stateful Backend NLU**
-   - *Choice:* Pair browser `SpeechRecognition` + `speechSynthesis` with `POST /api/voice/turn` (`backend/voice_engine.py`) alongside the primary LiveKit + Groq pipeline.
-   - *Tradeoff:* Browser Web Speech recognition varies by browser/OS (best on Chromium; unsupported on some browsers) and lacks Silero/Groq acoustic accuracy, but lets any reviewer speak to the agent and test real SQLite bookings with zero API keys.
-
-4. **Persistent `httpx.AsyncClient` + SQLite `BEGIN IMMEDIATE`**
-   - *Choice:* Session-scoped HTTP keep-alive pool (`agent/tools.py`) calling SQLite with `BEGIN IMMEDIATE` transactions.
-   - *Tradeoff:* Single-host write concurrency only, in exchange for zero external DB setup and **2–6 ms** tool latency.
+1. **Offline Whisper for speech, cloud LLM for language.** Audio stays on the machine and needs no STT key; only the transcript text goes to Groq. Tradeoff: CPU transcription adds latency and accuracy depends on the model size and mic.
+2. **Server-side confirmation guard instead of prompt-only.** The server refuses writes unless a read-back happened and the caller said yes, so a mishearing or an over-eager LLM cannot create bad bookings. Tradeoff: one extra conversational turn.
+3. **Groq with a rule-based fallback.** Natural conversation when Groq is available, deterministic behavior when it is not, with no context-losing hand-offs mid-booking.
+4. **Browser Voice instead of LiveKit by default.** No streaming service or extra keys. Tradeoff: less robust echo cancellation and barge-in than WebRTC.
+5. **SQLite with `BEGIN IMMEDIATE` and a single worker.** Zero setup and 2 to 6 ms tools, limited to single-host writes.
 
 ---
 
-## Known Limitations & Next Steps
+## Known Limitations
 
-### Known Limitations
-- **Browser Support for Keyless Voice:** `SpeechRecognition` is supported in Chromium-based browsers (Chrome, Edge) and requires HTTPS or `localhost`; other browsers fall back to the built-in turn text input or LiveKit WebRTC.
-- **Echo During Browser `speechSynthesis`:** Without headphones, speakers can trigger `SpeechRecognition` barge-in prematurely in Web Speech mode (LiveKit WebRTC handles acoustic echo cancellation natively).
-- **Single-Instance State & SSE:** SQLite locking and in-memory `_sse_subscribers` (`asyncio.Queue`) assume `--workers 1`.
-- **No Patient Auth or HIPAA/PII Redaction:** Names, phone numbers, and visit reasons are stored unencrypted in SQLite for demo visibility.
+- **Echo without headphones:** speaker audio can leak into the mic; mitigated but not eliminated.
+- **Accent/noise sensitivity:** `small.en` is far better than `base.en` but can still mishear. Typing in the box always works.
+- **Groq free-tier limits:** about 8k tokens per minute on `gpt-oss-20b`; heavy use can trigger retries.
+- **Single-instance state:** SQLite locking and in-memory SSE/session state assume one worker.
+- **No auth or PII protection:** names and phone numbers are stored unencrypted for demo visibility.
 
-### Next Steps
-- **Database & Pub/Sub Scaling:** Migrate `backend/db.py` to PostgreSQL (`SELECT ... FOR UPDATE`) + Redis pub/sub for multi-worker SSE fan-out.
-- **Telephony Integration:** Attach a LiveKit SIP trunk so callers can dial a real clinic phone number into `ClinicReceptionistAgent`.
-- **Acoustic & Model Tuning:** Benchmark `llama-3.1-8b-instant` vs `llama-3.3-70b-versatile` on live Groq calls and tune VAD/endpointing delays per deployment environment.
-- **Auth & Compliance:** Add caller verification (DOB/OTP), PII masking in telemetry logs, and OpenTelemetry trace export.
+---
+
+## Add-On Ideas
+
+**Voice & accuracy**
+- GPU Whisper (`FASTER_WHISPER_DEVICE=cuda`, `float16`) or `medium.en` / `large-v3` for higher accuracy.
+- Streaming transcription so words appear while the caller is still speaking.
+- Neural offline TTS (Piper or Kokoro) for a more natural voice than the browser/SAPI voice.
+- Hands-free wake word, and proper acoustic echo cancellation for speakers.
+- Multilingual support (Hindi, Kannada, Spanish) with Whisper multilingual models.
+
+**LLM & conversation**
+- Fully local LLM through Ollama so nothing leaves the machine.
+- Streaming LLM replies, starting TTS on the first sentence to cut perceived latency.
+- Smarter conversation memory and caller profiles (returning-patient recognition).
+
+**Clinic features**
+- Multi-doctor and multi-clinic scheduling, waitlist, and automatic rebooking of cancelled slots.
+- SMS / WhatsApp / email confirmations and reminders.
+- Calendar sync (Google or Outlook) and a patient self-service portal.
+- Insurance and symptom triage questions with escalation to a human receptionist.
+
+**Telephony & scale**
+- Real phone line via LiveKit SIP or Twilio.
+- PostgreSQL + Redis pub/sub for multi-worker deployments.
+- Docker image and one-command deploy.
+
+**Security & operations**
+- Caller verification (DOB or OTP), role-based staff dashboard, audit log.
+- PII masking in logs, encrypted storage, HIPAA/GDPR review.
+- Analytics dashboard (call volume, booking conversion, latency trends) and OpenTelemetry tracing.
+- Voice/text transcript export and call recordings with consent.

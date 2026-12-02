@@ -141,7 +141,9 @@
       setPill(el.pillLivekit, "LiveKit: ready", true);
       el.pillLivekit.hidden = !data.livekit_configured;
       el.btnConnect.hidden = !data.livekit_configured;
-      el.ttsProviderLabel.textContent = data.tts_provider === "deepgram" ? "Deepgram" : "Cartesia";
+      if (el.ttsProviderLabel) {
+        el.ttsProviderLabel.textContent = data.tts_provider === "deepgram" ? "Deepgram" : "Cartesia";
+      }
       initWebSpeechPill();
     } catch {
       setPill(el.pillApi, "FastAPI: offline", false);
