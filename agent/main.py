@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import os
+import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -21,13 +22,17 @@ from livekit.agents import (
     cli,
     function_tool,
     metrics,
+    stt,
+    utils,
 )
 from livekit.agents.metrics import EOUMetrics, LLMMetrics, STTMetrics, TTSMetrics
+from livekit.agents.types import APIConnectOptions, DEFAULT_API_CONNECT_OPTIONS, NOT_GIVEN, NotGivenOr
 from livekit.agents.voice import MetricsCollectedEvent
 from livekit.plugins import cartesia, deepgram, groq, silero
 
 from agent.metrics_tracker import TurnLatencyTracker
 from agent.tools import ClinicAPIClient
+from backend import local_speech
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT_DIR / ".env")
@@ -218,40 +223,63 @@ class ClinicReceptionistAgent(Agent):
         return self.last_assistant_reply or "I asked how I can help with your clinic appointment today."
 
 
-def _create_stt():
+class FasterWhisperSTT(stt.STT):
+    """LiveKit non-streaming STT adapter backed by local faster-whisper."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            capabilities=stt.STTCapabilities(streaming=False, interim_results=False)
+        )
+        self._model_name = os.getenv("FASTER_WHISPER_MODEL", "base.en").strip() or "base.en"
+
+    @property
+    def model(self) -> str:
+        return self._model_name
+
+    @property
+    def provider(self) -> str:
+        return "faster-whisper"
+
+    async def _recognize_impl(
+        self,
+        buffer: utils.AudioBuffer,
+        *,
+        language: NotGivenOr[str] = NOT_GIVEN,
+        conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
+    ) -> stt.SpeechEvent:
+        wav_bytes = utils.combine_frames(buffer).to_wav_bytes()
+        text, _ = await local_speech.transcribe_wav_bytes(wav_bytes)
+        resolved_lang = (
+            language
+            if isinstance(language, str) and language.strip()
+            else os.getenv("FASTER_WHISPER_LANGUAGE", "en")
+        )
+        return stt.SpeechEvent(
+            type=stt.SpeechEventType.FINAL_TRANSCRIPT,
+            request_id=uuid.uuid4().hex[:12],
+            alternatives=[stt.SpeechData(language=resolved_lang, text=text)],
+        )
+
+
+def _create_stt(vad: silero.VAD) -> stt.STT:
     """
-    Build the Groq Whisper STT engine — tuned for small-variation detection.
-
-    Three changes from the bare default:
-
-    1. language="en" + detect_language=False
-       Groq's default runs a language-detection probe on the first ~200 ms of
-       audio before transcribing.  That probe consumes the softest, most
-       variable part of an utterance (the leading edge) and sometimes drops it.
-       Pinning to English and disabling detection means Groq goes straight to
-       transcription — no audio is sacrificed to the probe.
-
-    2. prompt=<clinic vocabulary>
-       Whisper uses the prompt to bias its decoder toward expected words.
-       Without a prompt, low-confidence phonemes (soft 's', mumbled numbers,
-       clinic terms) can be silently skipped.  With a domain prompt, the decoder
-       finds the nearest matching word rather than outputting nothing.
-       Max 224 tokens — keep it short and representative.
+    Build the STT engine — uses local faster-whisper by default, or Groq Whisper
+    when STT_PROVIDER=groq (or faster-whisper is unavailable).
     """
-    clinic_prompt = (
-        "PulseCare clinic appointment booking. "
-        "Specialties: General Medicine, Dentistry, Dermatology, Pediatrics. "
-        "Doctors: Dr. Maya Patel, Dr. Elena Rostova, Dr. Marcus Chen, Dr. Priya Nair. "
-        "Common phrases: book appointment, cancel, reschedule, check availability, "
-        "confirm, phone number, patient name, date, time slot."
+    pref = os.getenv("STT_PROVIDER", "").strip().lower()
+    use_faster_whisper = (
+        pref in {"", "faster-whisper", "faster_whisper", "whisper", "auto"}
+        and local_speech.faster_whisper_supported()
+        and pref != "groq"
     )
-    # whisper-large-v3 is more accurate than turbo for soft/varied voices.
-    # Use turbo only if latency is critical and callers speak clearly.
+    if use_faster_whisper:
+        return stt.StreamAdapter(stt=FasterWhisperSTT(), vad=vad)
+
     return groq.STT(
         model=os.getenv("GROQ_STT_MODEL", "whisper-large-v3"),
         language=os.getenv("GROQ_STT_LANGUAGE", "en"),
         detect_language=False,   # skip language probe → no leading audio dropped
-        prompt=clinic_prompt,    # bias decoder toward clinic vocabulary
+        prompt=local_speech.CLINIC_WHISPER_PROMPT,
     )
 
 
@@ -319,18 +347,19 @@ async def entrypoint(ctx: JobContext) -> None:
     api_client = ClinicAPIClient(on_tool_event=on_tool_event)
     agent = ClinicReceptionistAgent(api_client=api_client)
 
+    vad = silero.VAD.load(
+        min_silence_duration=0.6,
+        min_speech_duration=0.15,
+        threshold=0.3,
+    )
     session = AgentSession(
-        stt=_create_stt(),
+        stt=_create_stt(vad),
         llm=groq.LLM(model=os.getenv("GROQ_LLM_MODEL", "llama-3.3-70b-versatile")),
         tts=_create_tts(),
         # FIX 1: Lower VAD threshold (0.3 vs default 0.5) so soft/quiet voices
         # are detected. min_silence_duration raised so short pauses mid-sentence
         # don't falsely end the utterance.
-        vad=silero.VAD.load(
-            min_silence_duration=0.6,
-            min_speech_duration=0.15,
-            threshold=0.3,
-        ),
+        vad=vad,
         allow_interruptions=True,
         min_interruption_duration=0.6,       # FIX 1b: was 0.4 — prevents background noise barge-in
         min_interruption_words=2,            # FIX 1c: was 1 — single-word noise no longer interrupts

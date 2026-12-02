@@ -15,7 +15,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import db, local_speech, voice_engine
+from . import db, local_speech, reply_engine, voice_engine
 from .models import (
     Appointment,
     BookAppointmentRequest,
@@ -107,6 +107,14 @@ def health() -> dict:
         os.getenv("DEEPGRAM_API_KEY") if tts_provider == "deepgram" else os.getenv("CARTESIA_API_KEY")
     )
 
+    local_stt_provider = local_speech.active_local_stt_provider()
+    faster_whisper_ready = local_speech.faster_whisper_supported()
+    stt_model = (
+        os.getenv("FASTER_WHISPER_MODEL", "base.en")
+        if local_stt_provider == "faster-whisper"
+        else os.getenv("GROQ_STT_MODEL", "whisper-large-v3-turbo")
+    )
+
     return {
         "status": "ok",
         "clinic": "PulseCare Medical & Dental Clinic",
@@ -117,9 +125,12 @@ def health() -> dict:
         "groq_configured": groq_ready,
         "tts_provider": tts_provider,
         "tts_configured": tts_ready,
-        "local_stt_available": groq_ready or local_speech.local_sapi_supported(),
+        "reply_engine": reply_engine.active_reply_engine(),
+        "local_stt_available": local_stt_provider != "none",
+        "local_stt_provider": local_stt_provider,
+        "faster_whisper_available": faster_whisper_ready,
         "local_tts_available": local_speech.local_sapi_supported(),
-        "stt_model": os.getenv("GROQ_STT_MODEL", "whisper-large-v3-turbo"),
+        "stt_model": stt_model,
         "llm_model": os.getenv("GROQ_LLM_MODEL", "openai/gpt-oss-20b"),
     }
 
@@ -219,13 +230,14 @@ async def delete_appointment(booking_id: str) -> Appointment:
 async def reset_demo_data() -> dict:
     db.init_db(force_reset=True)
     voice_engine.reset_sessions()
+    reply_engine.reset_sessions()
     await _broadcast_event("schedule_updated", {"action": "reset"})
     return {"status": "reset", "appointments": len(db.list_appointments())}
 
 
 @app.post("/api/voice/turn", response_model=VoiceTurnResponse)
 async def handle_voice_turn(payload: VoiceTurnRequest) -> VoiceTurnResponse:
-    result = voice_engine.process_voice_turn(
+    result = await reply_engine.respond(
         session_id=payload.session_id,
         transcript=payload.transcript,
         event=payload.event,
@@ -266,7 +278,7 @@ async def handle_voice_audio(
             schedule_changed=False,
         )
 
-    result = voice_engine.process_voice_turn(
+    result = await reply_engine.respond(
         session_id=session_id,
         transcript=transcript,
         event="speech",
@@ -317,7 +329,11 @@ def create_livekit_token(payload: LiveKitTokenRequest) -> LiveKitTokenResponse:
     lk_key = os.getenv("LIVEKIT_API_KEY", "")
     lk_secret = os.getenv("LIVEKIT_API_SECRET", "")
     tts_provider = os.getenv("TTS_PROVIDER", "cartesia").lower()
-    stt_model = os.getenv("GROQ_STT_MODEL", "whisper-large-v3-turbo")
+    stt_model = (
+        os.getenv("FASTER_WHISPER_MODEL", "base.en")
+        if local_speech.active_local_stt_provider() == "faster-whisper"
+        else os.getenv("GROQ_STT_MODEL", "whisper-large-v3-turbo")
+    )
     llm_model = os.getenv("GROQ_LLM_MODEL", "llama-3.3-70b-versatile")
 
     if _is_placeholder(lk_url) or _is_placeholder(lk_key) or _is_placeholder(lk_secret):

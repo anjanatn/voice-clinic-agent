@@ -15,7 +15,7 @@
         <div class="brand-mark">PC</div>
         <div>
           <h1>PulseCare Real-Time Voice Desk</h1>
-          <p class="subtitle">LiveKit + Groq (Whisper &amp; Llama) + <span id="tts-provider-label">Cartesia</span> · Keyless Browser Voice Fallback (Web Speech API)</p>
+          <p class="subtitle">Offline Faster-Whisper speech recognition · Browser voice replies</p>
         </div>
       </div>
 
@@ -41,9 +41,6 @@
       </div>
 
       <div class="action-buttons">
-        <button id="btn-browser-voice" class="btn btn-accent">
-          <span class="dot"></span> Talk Now (Keyless Browser Voice)
-        </button>
         <button id="btn-connect" class="btn btn-primary">
           <span class="dot"></span> Connect LiveKit Voice
         </button>
@@ -99,7 +96,7 @@
 
         <div class="chat-feed" id="chat-feed">
           <div class="empty-state">
-            Click <strong>Talk Now (Keyless Browser Voice)</strong> to speak directly via Web Speech API with zero API keys, or click <strong>Connect LiveKit Voice</strong> when <code>.env</code> keys are configured.
+            Click the <strong>mic</strong> button below to speak, or type a message and press <strong>Send</strong>.
           </div>
         </div>
 
@@ -107,9 +104,10 @@
           <input
             type="text"
             id="voice-text-input"
-            placeholder="Speak with the mic button above, or type a phrase here (e.g. 'Book dentistry tomorrow' or 'Sorry, can you repeat that')"
+            placeholder="Click the mic to speak, or type a phrase here (e.g. 'Book dentistry tomorrow' or 'Sorry, can you repeat that')"
           />
-          <button type="submit" class="btn btn-secondary btn-sm">Send Turn</button>
+          <button type="button" id="btn-browser-voice" class="btn-mic" title="Start voice (mic)" aria-label="Start voice"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v4M8 22h8"/></svg></button>
+          <button type="submit" class="btn btn-secondary btn-sm">Send</button>
         </form>
 
         <div class="waterfall-section">

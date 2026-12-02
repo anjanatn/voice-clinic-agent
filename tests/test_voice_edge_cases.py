@@ -189,9 +189,36 @@ def test_local_voice_tts_and_audio_roundtrip(client: TestClient):
     )
     assert audio_resp.status_code == 200
     body = audio_resp.json()
+    if health.get("faster_whisper_available"):
+        assert body["stt_provider"].startswith("faster-whisper:")
     assert "dentistry" in body["transcript"].lower()
     assert body["tool_events"][0]["name"] == "check_available_slots"
     assert "Dentistry" in body["reply"]
+
+
+def test_faster_whisper_provider_selection_and_livekit_adapter(monkeypatch):
+    from livekit.agents import stt
+    from livekit.plugins import silero
+
+    from agent.main import FasterWhisperSTT, _create_stt
+    from backend import local_speech
+
+    assert local_speech.faster_whisper_supported() is True
+    monkeypatch.delenv("STT_PROVIDER", raising=False)
+    assert local_speech.active_local_stt_provider() == "faster-whisper"
+
+    monkeypatch.setenv("STT_PROVIDER", "groq")
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test_key_value")
+    assert local_speech.active_local_stt_provider() == "groq"
+
+    monkeypatch.setenv("STT_PROVIDER", "faster-whisper")
+    assert local_speech.active_local_stt_provider() == "faster-whisper"
+
+    vad = silero.VAD.load()
+    lk_stt = _create_stt(vad)
+    assert isinstance(lk_stt, stt.StreamAdapter)
+    assert isinstance(lk_stt.wrapped_stt, FasterWhisperSTT)
+    assert lk_stt.provider == "faster-whisper"
 
 
 def test_booking_for_doctor_asks_for_patient_name(tmp_path, monkeypatch):

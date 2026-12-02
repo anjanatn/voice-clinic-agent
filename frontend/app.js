@@ -54,6 +54,8 @@
   let browserVoiceActive = false;
   let sttMode = SpeechRecognitionCtor ? "webspeech" : "local-vad";
   let localSttAvailable = false;
+  let localSttProvider = "";
+  let fasterWhisperAvailable = false;
   let localTtsAvailable = false;
   let recognition = null;
   let recognitionRunning = false;
@@ -91,6 +93,10 @@
   let vadLastVoiceAt = 0;
   let vadActiveFrames = 0;
   let vadBargeInFrames = 0;
+  let vadTtsBusySince = 0;
+  let greetedOnce = false;
+  const MIC_ICON = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v4M8 22h8"/></svg>`;
+  const STOP_ICON = `<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>`;
 
   function setPill(node, label, ok) {
     node.textContent = label;
@@ -100,7 +106,9 @@
   function initWebSpeechPill() {
     const hasRec = Boolean(SpeechRecognitionCtor);
     const hasTts = "speechSynthesis" in window;
-    if (hasRec && hasTts) {
+    if (fasterWhisperAvailable) {
+      setPill(el.pillWebSpeech, "Browser Voice: Faster-Whisper STT", true);
+    } else if (hasRec && hasTts) {
       setPill(el.pillWebSpeech, "Browser Voice: ready (keyless)", true);
     } else if (localSttAvailable) {
       setPill(el.pillWebSpeech, "Browser Voice: Local Mic VAD (offline)", true);
@@ -116,7 +124,12 @@
       const resp = await fetch("/api/health");
       const data = await resp.json();
       localSttAvailable = Boolean(data.local_stt_available);
+      localSttProvider = String(data.local_stt_provider || "");
+      fasterWhisperAvailable = Boolean(data.faster_whisper_available);
       localTtsAvailable = Boolean(data.local_tts_available);
+      if (fasterWhisperAvailable && !browserVoiceActive) {
+        sttMode = "local-vad";
+      }
       setPill(el.pillApi, `FastAPI: ${data.available_slots} open slots`, true);
       setPill(el.pillGroq, `Groq: ${data.groq_configured ? data.llm_model : "key needed"}`, data.groq_configured);
       setPill(
@@ -124,7 +137,10 @@
         `${data.tts_provider.toUpperCase()}: ${data.tts_configured ? "ready" : "key needed"}`,
         data.tts_configured
       );
-      setPill(el.pillLivekit, `LiveKit: ${data.livekit_configured ? "ready" : "key needed"}`, data.livekit_configured);
+      // LiveKit is optional: hide its pill and button entirely unless credentials exist.
+      setPill(el.pillLivekit, "LiveKit: ready", true);
+      el.pillLivekit.hidden = !data.livekit_configured;
+      el.btnConnect.hidden = !data.livekit_configured;
       el.ttsProviderLabel.textContent = data.tts_provider === "deepgram" ? "Deepgram" : "Cartesia";
       initWebSpeechPill();
     } catch {
@@ -744,17 +760,18 @@
       const ttsStartMs = await speakBrowserText(data.reply);
       const engineMs = Math.max(0.5, Number((data.server_ms - data.tool_total_ms).toFixed(1)));
 
+      const sttProviderLabel = data.stt_provider || localSttProvider || "local-stt";
       recordLatencyTurn(
         {
           turn_id: turnHistory.length + 1,
           eou_ms: 750,
           llm_ttft_ms: Math.round(data.stt_ms + engineMs),
-          tokens_per_sec: `Offline STT (${data.stt_provider || "sapi"})`,
+          tokens_per_sec: `STT (${sttProviderLabel})`,
           tool_total_ms: data.tool_total_ms,
           tts_ttfb_ms: ttsStartMs,
           perceived_total_ms: Math.round(apiRoundTripMs + ttsStartMs),
         },
-        "Local Mic VAD + Offline STT",
+        fasterWhisperAvailable ? "Local Mic VAD + Faster-Whisper" : "Local Mic VAD + Offline STT",
         data.awaiting_confirmation
       );
     } catch (err) {
@@ -823,7 +840,7 @@
           tts_ttfb_ms: ttsStartMs,
           perceived_total_ms: Math.round(apiRoundTripMs + ttsStartMs),
         },
-        sttMode === "local-vad" ? "Local Mic VAD + Offline STT" : "Keyless Browser Voice (Web Speech)",
+        sttMode === "local-vad" ? "Local Mic VAD + Offline STT" : "Browser Voice (Web Speech)",
         data.awaiting_confirmation
       );
     } catch (err) {
@@ -896,10 +913,21 @@
         vadPreRoll.push(new Float32Array(ch));
         if (vadPreRoll.length > 6) vadPreRoll.shift();
 
+        if (!ttsBusy) {
+          vadTtsBusySince = 0;
+        }
         if (ttsBusy) {
-          if (rms > 0.065) {
+          // Speaker bleed-through tripped barge-in on the agent's own voice.
+          // Ignore the mic for the first 900 ms of agent speech and then
+          // require ~370 ms of clearly loud speech before interrupting.
+          if (!vadTtsBusySince) vadTtsBusySince = now;
+          if (now - vadTtsBusySince < 900) {
+            vadBargeInFrames = 0;
+            return;
+          }
+          if (rms > 0.12) {
             vadBargeInFrames += 1;
-            if (vadBargeInFrames >= 3) {
+            if (vadBargeInFrames >= 8) {
               interruptSpeech("Barge-in");
               vadRecording = true;
               vadSamples = vadPreRoll.slice();
@@ -1237,7 +1265,8 @@
     cancelSpeechSynthesis();
     stopMicVisualizer();
     el.btnBrowserVoice.classList.remove("active-voice");
-    el.btnBrowserVoice.innerHTML = `<span class="dot"></span> Talk Now (Keyless Browser Voice)`;
+    el.btnBrowserVoice.innerHTML = MIC_ICON;
+    el.btnBrowserVoice.title = "Start voice (mic)";
     el.btnMute.disabled = true;
     el.btnMute.textContent = "Mute Mic";
     setAgentState("idle");
@@ -1270,9 +1299,10 @@
     webspeechAbortCount = 0;
     webspeechHasResult = false;
     webspeechSpeechHeardAt = 0;
-    sttMode = SpeechRecognitionCtor ? "webspeech" : "local-vad";
+    sttMode = fasterWhisperAvailable || !SpeechRecognitionCtor ? "local-vad" : "webspeech";
     el.btnBrowserVoice.classList.add("active-voice");
-    el.btnBrowserVoice.innerHTML = `<span class="dot"></span> Stop Browser Voice`;
+    el.btnBrowserVoice.innerHTML = STOP_ICON;
+    el.btnBrowserVoice.title = "Stop voice";
     el.btnMute.disabled = false;
     el.btnMute.textContent = "Mute Mic";
 
@@ -1287,14 +1317,23 @@
     if (sttMode === "webspeech") {
       startWebSpeechRecognition(0);
     } else {
-      appendSystemNote("🎙 Local Mic VAD + Offline Speech Recognition active. Speak into your microphone!");
+      appendSystemNote(
+        fasterWhisperAvailable
+          ? "🎙 Local Mic VAD + Faster-Whisper STT active. Speak into your microphone!"
+          : "🎙 Local Mic VAD + Offline Speech Recognition active. Speak into your microphone!"
+      );
       setAgentState("listening");
       resetSilenceTimer();
     }
 
-    const greeting = "Hi, I'm Maya from PulseCare Clinic. Ask me for open slots, or say a booking ID.";
-    appendTranscript("assistant", greeting, true);
-    await speakBrowserText(greeting);
+    // Greet once per conversation. Re-starting the mic (or the mic restarting after an
+    // error) must not make Maya introduce herself again and again.
+    if (!greetedOnce) {
+      greetedOnce = true;
+      const greeting = "Hi, I'm Maya from PulseCare Clinic. Ask me for open slots, or say a booking ID.";
+      appendTranscript("assistant", greeting, true);
+      await speakBrowserText(greeting);
+    }
   }
 
   // ---- LiveKit + Groq WebRTC Voice Mode ----
@@ -1323,7 +1362,7 @@
 
     const LiveKit = window.LivekitClient;
     if (!LiveKit) {
-      appendSystemNote("⚠ LiveKit client SDK failed to load. Check network access or use Keyless Browser Voice.");
+      appendSystemNote("⚠ LiveKit client SDK failed to load. Check network access or use the mic button or the text box.");
       return;
     }
 
@@ -1348,7 +1387,7 @@
       if (!tokenData.configured) {
         appendTranscript(
           "assistant",
-          "LiveKit credentials are not configured in .env yet. Click 'Talk Now (Keyless Browser Voice)' to speak immediately with zero API keys, or add LIVEKIT_*, GROQ_API_KEY, and CARTESIA_API_KEY to .env.",
+          "LiveKit is not used here. Click the mic button to talk with offline Whisper.",
           true
         );
         return;
@@ -1632,12 +1671,14 @@
     if (!browserVoiceActive && !isTtsSpeaking()) setAgentState("idle");
   });
   el.btnReset.addEventListener("click", async () => {
+    greetedOnce = false;
     latestBookingId = null;
     await fetch("/api/reset", { method: "POST" });
     await refreshSchedule();
     await refreshHealth();
   });
   el.btnClearChat.addEventListener("click", () => {
+    greetedOnce = false;
     el.chatFeed.innerHTML = `<div class="empty-state">Conversation log cleared.</div>`;
     turnHistory.length = 0;
     lastAssistantMsgEl = null;

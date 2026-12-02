@@ -78,6 +78,7 @@ class VoiceTurnResponse(BaseModel):
     server_ms: float
     awaiting_confirmation: bool
     schedule_changed: bool
+    reply_engine: str = "rules"
 
 
 class VoiceAudioResponse(VoiceTurnResponse):
