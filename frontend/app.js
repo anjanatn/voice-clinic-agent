@@ -42,32 +42,55 @@
   };
 
   let room = null;
+  let livekitConnecting = false;
   let isMuted = false;
   let interimUserMsg = null;
   let lastAssistantMsgEl = null;
   const turnHistory = [];
   let latestBookingId = null;
 
-  // Keyless Browser Voice state (Web Speech API)
+  // Keyless Browser Voice state (Web Speech API + Local Mic VAD fallback)
   const browserSessionId = `browser-${Math.random().toString(36).slice(2, 10)}`;
   let browserVoiceActive = false;
+  let sttMode = SpeechRecognitionCtor ? "webspeech" : "local-vad";
+  let localSttAvailable = false;
+  let localTtsAvailable = false;
   let recognition = null;
+  let recognitionRunning = false;
+  let recognitionRestartTimer = null;
   let micStream = null;
   let audioCtx = null;
+  let micSource = null;
+  let vadAnalyser = null;
+  let vadProcessor = null;
+  let vadGain = null;
   let vadRafId = null;
   let silenceTimer = null;
-  // Browser-voice turn handling: what Maya is saying right now (to filter her own
-  // voice leaking back into the mic), final speech waiting to be sent as one turn,
-  // and whether a turn request is already in flight.
-  let agentSpokenText = "";
-  let agentSpeechEndedAt = 0;
-  let pendingFinalText = "";
-  let finalFlushTimer = null;
-  let turnInFlight = false;
-  let queuedTurnText = "";
-  const FINAL_MERGE_MS = 650;
-  const ECHO_TAIL_MS = 900;
   let browserMute = false;
+  let turnInFlight = false;
+  let activeUtterance = null;
+  let activeAudioEl = null;
+  let activeAudioUrl = null;
+  let activeSpokenText = "";
+  let ttsCancelTimer = null;
+  let ttsEndFallbackTimer = null;
+  let ttsFallbackTimer = null;
+  let audioPlayTimeoutTimer = null;
+  let audioEndFallbackTimer = null;
+  let lastVadResetAt = 0;
+  let webspeechAbortCount = 0;
+  let webspeechHasResult = false;
+  let webspeechSpeechHeardAt = 0;
+
+  // Local VAD recording state
+  let vadRecording = false;
+  let vadSamples = [];
+  let vadSampleCount = 0;
+  let vadPreRoll = [];
+  let vadSpeechStartAt = 0;
+  let vadLastVoiceAt = 0;
+  let vadActiveFrames = 0;
+  let vadBargeInFrames = 0;
 
   function setPill(node, label, ok) {
     node.textContent = label;
@@ -79,6 +102,8 @@
     const hasTts = "speechSynthesis" in window;
     if (hasRec && hasTts) {
       setPill(el.pillWebSpeech, "Browser Voice: ready (keyless)", true);
+    } else if (localSttAvailable) {
+      setPill(el.pillWebSpeech, "Browser Voice: Local Mic VAD (offline)", true);
     } else if (hasTts) {
       setPill(el.pillWebSpeech, "Browser Voice: TTS + text (no STT)", false);
     } else {
@@ -90,6 +115,8 @@
     try {
       const resp = await fetch("/api/health");
       const data = await resp.json();
+      localSttAvailable = Boolean(data.local_stt_available);
+      localTtsAvailable = Boolean(data.local_tts_available);
       setPill(el.pillApi, `FastAPI: ${data.available_slots} open slots`, true);
       setPill(el.pillGroq, `Groq: ${data.groq_configured ? data.llm_model : "key needed"}`, data.groq_configured);
       setPill(
@@ -99,6 +126,7 @@
       );
       setPill(el.pillLivekit, `LiveKit: ${data.livekit_configured ? "ready" : "key needed"}`, data.livekit_configured);
       el.ttsProviderLabel.textContent = data.tts_provider === "deepgram" ? "Deepgram" : "Cartesia";
+      initWebSpeechPill();
     } catch {
       setPill(el.pillApi, "FastAPI: offline", false);
     }
@@ -327,197 +355,702 @@
       .join("");
   }
 
-  // ---- Keyless Browser Voice Mode (Web Speech API) ----
+  // ---- Keyless Browser Voice Mode (Web Speech API + Local Mic VAD Fallback) ----
+  function isTtsSpeaking() {
+    const synthBusy = Boolean(
+      "speechSynthesis" in window &&
+        (window.speechSynthesis.speaking || window.speechSynthesis.pending || activeUtterance)
+    );
+    const audioBusy = Boolean(activeAudioEl && !activeAudioEl.paused);
+    return synthBusy || audioBusy;
+  }
+
+  function isEchoOfAssistant(transcript) {
+    if (!isTtsSpeaking() || !activeSpokenText) return false;
+    const norm = (s) =>
+      String(s || "")
+        .toLowerCase()
+        .replace(/[^a-z0-9\s]/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+    const spoken = norm(activeSpokenText);
+    const heard = norm(transcript);
+    if (!heard || heard.length < 3) return false;
+    if (/^(stop|wait|hold on|excuse me|no|cancel|repeat)\b/.test(heard)) {
+      return false;
+    }
+    const heardWords = heard.split(" ").filter(Boolean);
+    if (heardWords.length < 3 && heard.length < 18) {
+      return false;
+    }
+    return spoken.includes(heard);
+  }
+
   function resetSilenceTimer() {
     clearTimeout(silenceTimer);
-    if (!browserVoiceActive) return;
+    if (!browserVoiceActive || browserMute) return;
     silenceTimer = setTimeout(() => {
-      if (browserVoiceActive && !(window.speechSynthesis && window.speechSynthesis.speaking)) {
+      if (browserVoiceActive && !browserMute && !turnInFlight && !isTtsSpeaking() && !vadRecording) {
         sendBrowserVoiceTurn("", "silence");
+      } else if (browserVoiceActive && !browserMute) {
+        resetSilenceTimer();
       }
     }, 10000);
   }
 
-  function normalizeWords(text) {
-    return (text || "")
-      .toLowerCase()
-      .replace(/[^a-z0-9\s']/g, " ")
-      .split(/\s+/)
-      .filter(Boolean);
-  }
-
-  // True when recognized text is mostly Maya's own words picked up from the speakers.
-  function isLikelyEcho(text) {
-    const speakingNow = "speechSynthesis" in window && window.speechSynthesis.speaking;
-    if (!speakingNow && performance.now() - agentSpeechEndedAt > ECHO_TAIL_MS) return false;
-    const heard = normalizeWords(text);
-    if (!heard.length) return true;
-    const spoken = new Set(normalizeWords(agentSpokenText));
-    if (!spoken.size) return false;
-    const overlap = heard.filter((w) => spoken.has(w)).length;
-    return overlap / heard.length >= 0.6;
-  }
-
-  function flushPendingFinal() {
-    clearTimeout(finalFlushTimer);
-    finalFlushTimer = null;
-    const text = pendingFinalText.trim();
-    pendingFinalText = "";
-    if (!text || !browserVoiceActive) return;
-    if (turnInFlight) {
-      queuedTurnText = `${queuedTurnText} ${text}`.trim();
-      return;
+  function cancelSpeechSynthesis() {
+    clearTimeout(ttsCancelTimer);
+    clearTimeout(ttsEndFallbackTimer);
+    clearTimeout(ttsFallbackTimer);
+    clearTimeout(audioPlayTimeoutTimer);
+    clearTimeout(audioEndFallbackTimer);
+    activeUtterance = null;
+    activeSpokenText = "";
+    if ("speechSynthesis" in window) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {}
     }
-    sendBrowserVoiceTurn(text, "speech");
+    if (activeAudioEl) {
+      try {
+        activeAudioEl.onplay = null;
+        activeAudioEl.onended = null;
+        activeAudioEl.onerror = null;
+        activeAudioEl.pause();
+        activeAudioEl.src = "";
+      } catch {}
+      activeAudioEl = null;
+    }
+    if (activeAudioUrl) {
+      URL.revokeObjectURL(activeAudioUrl);
+      activeAudioUrl = null;
+    }
   }
 
   function interruptSpeech(reason = "Barge-in") {
-    if ("speechSynthesis" in window && window.speechSynthesis.speaking) {
-      window.speechSynthesis.cancel();
+    if (isTtsSpeaking()) {
+      cancelSpeechSynthesis();
       appendSystemNote(`⚡ ${reason}: caller interrupted agent`);
-      if (browserVoiceActive) setAgentState("listening");
+      if (browserVoiceActive) {
+        setAgentState("listening");
+        resetSilenceTimer();
+      }
+    }
+  }
+
+  async function playBackendTtsFallback(text, t0, resolveOnce) {
+    clearTimeout(audioPlayTimeoutTimer);
+    clearTimeout(audioEndFallbackTimer);
+    if (!localTtsAvailable) {
+      if (browserVoiceActive) {
+        setAgentState("listening");
+        resetSilenceTimer();
+      } else {
+        setAgentState("idle");
+      }
+      resolveOnce(0);
+      return;
+    }
+    let audio = null;
+    let url = null;
+    const cleanupAudio = () => {
+      clearTimeout(audioPlayTimeoutTimer);
+      clearTimeout(audioEndFallbackTimer);
+      if (audio && activeAudioEl !== audio) return;
+      if (activeAudioEl) {
+        try {
+          activeAudioEl.onplay = null;
+          activeAudioEl.onended = null;
+          activeAudioEl.onerror = null;
+          activeAudioEl.pause();
+        } catch {}
+        activeAudioEl = null;
+      }
+      if (activeAudioUrl && (!url || activeAudioUrl === url)) {
+        URL.revokeObjectURL(activeAudioUrl);
+        activeAudioUrl = null;
+      }
+      activeSpokenText = "";
+      if (browserVoiceActive) {
+        setAgentState("listening");
+        resetSilenceTimer();
+      } else {
+        setAgentState("idle");
+      }
+      resolveOnce(0);
+    };
+
+    try {
+      const resp = await fetch("/api/voice/tts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text }),
+      });
+      if (!resp.ok) {
+        throw new Error(`TTS HTTP ${resp.status}`);
+      }
+      const blob = await resp.blob();
+      url = URL.createObjectURL(blob);
+      audio = new Audio(url);
+      activeAudioEl = audio;
+      activeAudioUrl = url;
+      activeSpokenText = text;
+
+      audio.onplay = () => {
+        if (activeAudioEl !== audio) return;
+        clearTimeout(audioPlayTimeoutTimer);
+        setAgentState("speaking");
+        clearTimeout(audioEndFallbackTimer);
+        audioEndFallbackTimer = setTimeout(cleanupAudio, Math.max(5000, text.length * 90 + 2000));
+        resolveOnce(Math.round(performance.now() - t0));
+      };
+      audio.onended = cleanupAudio;
+      audio.onerror = cleanupAudio;
+
+      audioPlayTimeoutTimer = setTimeout(() => {
+        if (activeAudioEl === audio && audio.paused) {
+          cleanupAudio();
+        }
+      }, 2500);
+
+      await audio.play();
+    } catch {
+      cleanupAudio();
     }
   }
 
   function speakBrowserText(text) {
     return new Promise((resolve) => {
-      if (!("speechSynthesis" in window)) {
+      if (!text) {
         resolve(0);
         return;
       }
-      window.speechSynthesis.cancel();
+
+      clearTimeout(ttsCancelTimer);
+      clearTimeout(ttsEndFallbackTimer);
+      clearTimeout(ttsFallbackTimer);
+      clearTimeout(audioPlayTimeoutTimer);
+      clearTimeout(audioEndFallbackTimer);
+
+      const t0 = performance.now();
+      let resolved = false;
+      const resolveOnce = (ms) => {
+        if (!resolved) {
+          resolved = true;
+          resolve(ms);
+        }
+      };
+
+      if (!("speechSynthesis" in window)) {
+        playBackendTtsFallback(text, t0, resolveOnce);
+        return;
+      }
+
       const utter = new SpeechSynthesisUtterance(text);
       utter.rate = 1.04;
-      agentSpokenText = text;
-      const t0 = performance.now();
+      activeUtterance = utter;
+      activeSpokenText = text;
       let started = false;
-      utter.onstart = () => {
-        started = true;
-        setAgentState("speaking");
-        resolve(Math.round(performance.now() - t0));
-      };
-      utter.onend = () => {
-        agentSpeechEndedAt = performance.now();
+
+      const finishUtterance = (cancelSynth = false) => {
+        if (activeUtterance !== utter) return;
+        clearTimeout(ttsEndFallbackTimer);
+        clearTimeout(ttsFallbackTimer);
+        activeUtterance = null;
+        activeSpokenText = "";
+        if (cancelSynth && "speechSynthesis" in window) {
+          try {
+            window.speechSynthesis.cancel();
+          } catch {}
+        }
         if (browserVoiceActive) {
           setAgentState("listening");
           resetSilenceTimer();
         } else {
           setAgentState("idle");
         }
-        if (!started) resolve(0);
+        resolveOnce(started ? Math.round(performance.now() - t0) : 0);
       };
+
+      utter.onstart = () => {
+        if (activeUtterance !== utter) return;
+        started = true;
+        clearTimeout(ttsFallbackTimer);
+        setAgentState("speaking");
+        clearTimeout(ttsEndFallbackTimer);
+        ttsEndFallbackTimer = setTimeout(
+          () => finishUtterance(true),
+          Math.max(4500, text.length * 80 + 1500)
+        );
+        resolveOnce(Math.round(performance.now() - t0));
+      };
+      utter.onend = () => finishUtterance(false);
       utter.onerror = () => {
-        agentSpeechEndedAt = performance.now();
-        if (browserVoiceActive) setAgentState("listening");
-        if (!started) resolve(0);
+        if (activeUtterance !== utter) return;
+        if (!started && localTtsAvailable) {
+          activeUtterance = null;
+          clearTimeout(ttsEndFallbackTimer);
+          clearTimeout(ttsFallbackTimer);
+          playBackendTtsFallback(text, t0, resolveOnce);
+          return;
+        }
+        finishUtterance(true);
       };
-      window.speechSynthesis.speak(utter);
-      setTimeout(() => {
-        if (!started) resolve(Math.round(performance.now() - t0));
-      }, 600);
+
+      const startSpeaking = () => {
+        if (activeUtterance !== utter) {
+          resolveOnce(0);
+          return;
+        }
+        if (window.speechSynthesis.paused) {
+          window.speechSynthesis.resume();
+        }
+        window.speechSynthesis.speak(utter);
+
+        // If browser speechSynthesis silently fails to start, fall back to offline SAPI WAV TTS
+        ttsFallbackTimer = setTimeout(() => {
+          if (!started && activeUtterance === utter) {
+            if (localTtsAvailable) {
+              activeUtterance = null;
+              window.speechSynthesis.cancel();
+              playBackendTtsFallback(text, t0, resolveOnce);
+            } else {
+              resolveOnce(Math.round(performance.now() - t0));
+              finishUtterance(true);
+            }
+          }
+        }, 650);
+      };
+
+      if (activeAudioEl) {
+        try {
+          activeAudioEl.onplay = null;
+          activeAudioEl.onended = null;
+          activeAudioEl.onerror = null;
+          activeAudioEl.pause();
+        } catch {}
+        activeAudioEl = null;
+      }
+
+      // Chrome/Edge can silently drop speak() if called in the same tick as cancel()
+      if (window.speechSynthesis.speaking || window.speechSynthesis.pending) {
+        window.speechSynthesis.cancel();
+        ttsCancelTimer = setTimeout(startSpeaking, 40);
+      } else {
+        startSpeaking();
+      }
     });
+  }
+
+  function encodeWav16k(floatChunks, inputSampleRate) {
+    let totalLen = 0;
+    for (const c of floatChunks) totalLen += c.length;
+    const merged = new Float32Array(totalLen);
+    let offset = 0;
+    for (const c of floatChunks) {
+      merged.set(c, offset);
+      offset += c.length;
+    }
+
+    const targetRate = 16000;
+    let resampled = merged;
+    if (inputSampleRate !== targetRate && totalLen > 0) {
+      const ratio = inputSampleRate / targetRate;
+      const newLen = Math.max(1, Math.round(totalLen / ratio));
+      resampled = new Float32Array(newLen);
+      for (let i = 0; i < newLen; i++) {
+        const srcIdx = i * ratio;
+        const lo = Math.floor(srcIdx);
+        const hi = Math.min(totalLen - 1, lo + 1);
+        const frac = srcIdx - lo;
+        resampled[i] = merged[lo] * (1 - frac) + merged[hi] * frac;
+      }
+    }
+
+    const dataBytes = resampled.length * 2;
+    const buffer = new ArrayBuffer(44 + dataBytes);
+    const view = new DataView(buffer);
+    const writeStr = (pos, s) => {
+      for (let i = 0; i < s.length; i++) view.setUint8(pos + i, s.charCodeAt(i));
+    };
+
+    writeStr(0, "RIFF");
+    view.setUint32(4, 36 + dataBytes, true);
+    writeStr(8, "WAVE");
+    writeStr(12, "fmt ");
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true); // PCM
+    view.setUint16(22, 1, true); // mono
+    view.setUint32(24, targetRate, true);
+    view.setUint32(28, targetRate * 2, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    writeStr(36, "data");
+    view.setUint32(40, dataBytes, true);
+
+    let bytePos = 44;
+    for (let i = 0; i < resampled.length; i++) {
+      const s = Math.max(-1, Math.min(1, resampled[i]));
+      view.setInt16(bytePos, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+      bytePos += 2;
+    }
+    return new Blob([buffer], { type: "audio/wav" });
+  }
+
+  async function sendLocalAudioTurn(wavBlob) {
+    if (turnInFlight || !browserVoiceActive) return;
+    clearTimeout(silenceTimer);
+    turnInFlight = true;
+    setAgentState("thinking");
+
+    const t0 = performance.now();
+    try {
+      const url = `/api/voice/audio?session_id=${encodeURIComponent(browserSessionId)}&patient_name=${encodeURIComponent(
+        el.patientName.value.trim()
+      )}`;
+      const resp = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "audio/wav" },
+        body: wavBlob,
+      });
+      if (!resp.ok) {
+        throw new Error(`Voice audio API failed (${resp.status})`);
+      }
+      const data = await resp.json();
+      const apiRoundTripMs = performance.now() - t0;
+
+      if (!data.transcript || !data.transcript.trim()) {
+        if (interimUserMsg) {
+          interimUserMsg.remove();
+          interimUserMsg = null;
+        }
+        if (browserVoiceActive && !isTtsSpeaking()) {
+          setAgentState("listening");
+          resetSilenceTimer();
+        }
+        return;
+      }
+
+      appendTranscript("user", data.transcript.trim(), true);
+
+      for (const ev of data.tool_events || []) {
+        appendToolCard(ev);
+      }
+      if (data.schedule_changed) {
+        refreshSchedule();
+      }
+
+      appendTranscript("assistant", data.reply, true);
+      const ttsStartMs = await speakBrowserText(data.reply);
+      const engineMs = Math.max(0.5, Number((data.server_ms - data.tool_total_ms).toFixed(1)));
+
+      recordLatencyTurn(
+        {
+          turn_id: turnHistory.length + 1,
+          eou_ms: 750,
+          llm_ttft_ms: Math.round(data.stt_ms + engineMs),
+          tokens_per_sec: `Offline STT (${data.stt_provider || "sapi"})`,
+          tool_total_ms: data.tool_total_ms,
+          tts_ttfb_ms: ttsStartMs,
+          perceived_total_ms: Math.round(apiRoundTripMs + ttsStartMs),
+        },
+        "Local Mic VAD + Offline STT",
+        data.awaiting_confirmation
+      );
+    } catch (err) {
+      if (interimUserMsg) {
+        interimUserMsg.remove();
+        interimUserMsg = null;
+      }
+      appendSystemNote(`⚠ Local voice turn failed: ${err.message}`);
+      setAgentState(browserVoiceActive ? "listening" : "idle");
+      if (browserVoiceActive) resetSilenceTimer();
+    } finally {
+      turnInFlight = false;
+    }
   }
 
   async function sendBrowserVoiceTurn(transcript, event = "speech") {
     clearTimeout(silenceTimer);
-    if (turnInFlight) {
-      // Never run two turns at once: the second reply would cut off the first and
-      // the server-side dialogue state would see the turns out of order.
-      if (event === "speech") queuedTurnText = `${queuedTurnText} ${transcript}`.trim();
+    if (event === "silence" && (turnInFlight || browserMute || isTtsSpeaking() || vadRecording)) {
       return;
     }
-    turnInFlight = true;
-    try {
-      await runBrowserVoiceTurn(transcript, event);
-    } finally {
-      turnInFlight = false;
-    }
-    if (queuedTurnText && browserVoiceActive) {
-      const next = queuedTurnText;
-      queuedTurnText = "";
-      sendBrowserVoiceTurn(next, "speech");
-    }
-  }
 
-  async function runBrowserVoiceTurn(transcript, event) {
     if (event === "speech" && transcript.trim()) {
       appendTranscript("user", transcript.trim(), true);
     } else if (event === "silence") {
       appendSystemNote("⏱ Silence detected (10s) — prompting caller...");
     }
 
+    turnInFlight = true;
     setAgentState("thinking");
     const t0 = performance.now();
-    const resp = await fetch("/api/voice/turn", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        session_id: browserSessionId,
-        transcript,
-        event,
-        patient_name: el.patientName.value.trim(),
-      }),
-    });
-    const data = await resp.json();
-    const apiRoundTripMs = performance.now() - t0;
+    try {
+      const resp = await fetch("/api/voice/turn", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          session_id: browserSessionId,
+          transcript,
+          event,
+          patient_name: el.patientName.value.trim(),
+        }),
+      });
+      if (!resp.ok) {
+        throw new Error(`Voice turn API failed (${resp.status})`);
+      }
+      const data = await resp.json();
+      const apiRoundTripMs = performance.now() - t0;
 
-    for (const ev of data.tool_events || []) {
-      appendToolCard(ev);
+      for (const ev of data.tool_events || []) {
+        appendToolCard(ev);
+      }
+      if (data.schedule_changed) {
+        refreshSchedule();
+      }
+
+      appendTranscript("assistant", data.reply, true);
+      const ttsStartMs = await speakBrowserText(data.reply);
+      const engineMs = Math.max(0.5, Number((apiRoundTripMs - data.tool_total_ms).toFixed(1)));
+
+      recordLatencyTurn(
+        {
+          turn_id: turnHistory.length + 1,
+          eou_ms: 0,
+          llm_ttft_ms: engineMs,
+          tokens_per_sec: "Keyless NLU",
+          tool_total_ms: data.tool_total_ms,
+          tts_ttfb_ms: ttsStartMs,
+          perceived_total_ms: Math.round(apiRoundTripMs + ttsStartMs),
+        },
+        sttMode === "local-vad" ? "Local Mic VAD + Offline STT" : "Keyless Browser Voice (Web Speech)",
+        data.awaiting_confirmation
+      );
+    } catch (err) {
+      appendSystemNote(`⚠ Voice turn failed: ${err.message}`);
+      setAgentState(browserVoiceActive ? "listening" : "idle");
+      if (browserVoiceActive) resetSilenceTimer();
+    } finally {
+      turnInFlight = false;
     }
-    if (data.schedule_changed) {
-      refreshSchedule();
-    }
+  }
 
-    appendTranscript("assistant", data.reply, true);
-    const ttsStartMs = await speakBrowserText(data.reply);
-    const engineMs = Math.max(0.5, Number((apiRoundTripMs - data.tool_total_ms).toFixed(1)));
-
-    recordLatencyTurn(
-      {
-        turn_id: turnHistory.length + 1,
-        eou_ms: 0,
-        llm_ttft_ms: engineMs,
-        tokens_per_sec: "Keyless NLU",
-        tool_total_ms: data.tool_total_ms,
-        tts_ttfb_ms: ttsStartMs,
-        perceived_total_ms: Math.round(apiRoundTripMs + ttsStartMs),
-      },
-      "Keyless Browser Voice (Web Speech)",
-      data.awaiting_confirmation
-    );
+  function resetVadBuffers() {
+    vadRecording = false;
+    vadSamples = [];
+    vadSampleCount = 0;
+    vadPreRoll = [];
+    vadActiveFrames = 0;
+    vadBargeInFrames = 0;
   }
 
   async function startMicVisualizer() {
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return;
-    try {
-      micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const Ctx = window.AudioContext || window.webkitAudioContext;
-      if (!Ctx) return;
-      audioCtx = new Ctx();
-      const source = audioCtx.createMediaStreamSource(micStream);
-      const analyser = audioCtx.createAnalyser();
-      analyser.fftSize = 32;
-      source.connect(analyser);
-      const buf = new Uint8Array(analyser.frequencyBinCount);
-      const bars = el.waveform.querySelectorAll("span");
-      const loop = () => {
-        if (!browserVoiceActive) return;
-        analyser.getByteFrequencyData(buf);
-        bars.forEach((bar, idx) => {
-          const val = buf[idx % buf.length] || 0;
-          bar.style.height = `${Math.max(5, Math.min(22, Math.round(val / 10)))}px`;
-        });
-        vadRafId = requestAnimationFrame(loop);
-      };
-      loop();
-    } catch {
-      // Mic visualizer optional if blocked
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      throw new Error("Microphone capture (getUserMedia) is unavailable in this browser.");
     }
+    micStream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      },
+    });
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return;
+    audioCtx = new Ctx();
+    if (audioCtx.state === "suspended") {
+      await audioCtx.resume().catch(() => {});
+    }
+    micSource = audioCtx.createMediaStreamSource(micStream);
+    vadAnalyser = audioCtx.createAnalyser();
+    vadAnalyser.fftSize = 64;
+    micSource.connect(vadAnalyser);
+
+    // Local VAD PCM recorder (captures audio cleanly when sttMode === "local-vad")
+    vadProcessor = audioCtx.createScriptProcessor(2048, 1, 1);
+    vadGain = audioCtx.createGain();
+    vadGain.gain.value = 0;
+    micSource.connect(vadProcessor);
+    vadProcessor.connect(vadGain);
+    vadGain.connect(audioCtx.destination);
+
+    resetVadBuffers();
+    const inputRate = audioCtx.sampleRate;
+    const maxSamples = inputRate * 12;
+
+    vadProcessor.onaudioprocess = (ev) => {
+      if (!browserVoiceActive || browserMute || sttMode !== "local-vad") {
+        if (vadRecording) resetVadBuffers();
+        return;
+      }
+      const ch = ev.inputBuffer.getChannelData(0);
+      let sumSq = 0;
+      for (let i = 0; i < ch.length; i++) {
+        sumSq += ch[i] * ch[i];
+      }
+      const rms = Math.sqrt(sumSq / ch.length);
+      const now = performance.now();
+      const ttsBusy = isTtsSpeaking();
+
+      if (!vadRecording) {
+        vadPreRoll.push(new Float32Array(ch));
+        if (vadPreRoll.length > 6) vadPreRoll.shift();
+
+        if (ttsBusy) {
+          if (rms > 0.065) {
+            vadBargeInFrames += 1;
+            if (vadBargeInFrames >= 3) {
+              interruptSpeech("Barge-in");
+              vadRecording = true;
+              vadSamples = vadPreRoll.slice();
+              vadSampleCount = vadSamples.reduce((n, a) => n + a.length, 0);
+              vadSpeechStartAt = now;
+              vadLastVoiceAt = now;
+              vadActiveFrames = 3;
+              vadBargeInFrames = 0;
+              appendTranscript("user", "Listening...", false);
+            }
+          } else {
+            vadBargeInFrames = 0;
+          }
+          return;
+        }
+
+        if (!turnInFlight && rms > 0.014) {
+          vadRecording = true;
+          vadSamples = vadPreRoll.slice();
+          vadSampleCount = vadSamples.reduce((n, a) => n + a.length, 0);
+          vadSpeechStartAt = now;
+          vadLastVoiceAt = now;
+          vadActiveFrames = 1;
+          resetSilenceTimer();
+          appendTranscript("user", "Listening...", false);
+        }
+        return;
+      }
+
+      vadSamples.push(new Float32Array(ch));
+      vadSampleCount += ch.length;
+
+      if (rms > 0.011) {
+        vadLastVoiceAt = now;
+        vadActiveFrames += 1;
+        resetSilenceTimer();
+      }
+
+      if (now - vadLastVoiceAt >= 750 || vadSampleCount >= maxSamples) {
+        const chunks = vadSamples;
+        const speechMs = vadLastVoiceAt - vadSpeechStartAt;
+        const activeFrames = vadActiveFrames;
+        resetVadBuffers();
+        if (speechMs < 60 && activeFrames < 2) {
+          if (interimUserMsg) {
+            interimUserMsg.remove();
+            interimUserMsg = null;
+          }
+          return;
+        }
+        const wavBlob = encodeWav16k(chunks, inputRate);
+        sendLocalAudioTurn(wavBlob);
+      }
+    };
+
+    const freqBuf = new Uint8Array(vadAnalyser.frequencyBinCount);
+    const timeBuf = new Uint8Array(vadAnalyser.fftSize);
+    const bars = el.waveform.querySelectorAll("span");
+    el.waveform.classList.add("mic-live");
+
+    const loop = () => {
+      if (!browserVoiceActive) return;
+      if (audioCtx && audioCtx.state === "suspended") {
+        audioCtx.resume().catch(() => {});
+      }
+      vadAnalyser.getByteFrequencyData(freqBuf);
+      vadAnalyser.getByteTimeDomainData(timeBuf);
+
+      let sumSq = 0;
+      for (let i = 0; i < timeBuf.length; i++) {
+        const centered = (timeBuf[i] - 128) / 128;
+        sumSq += centered * centered;
+      }
+      const rms = Math.sqrt(sumSq / timeBuf.length);
+      const speakingDetected = !browserMute && rms > 0.025;
+      const now = performance.now();
+
+      if (speakingDetected) {
+        el.waveform.classList.add("vad-speaking");
+        if (!isTtsSpeaking() && now - lastVadResetAt > 500) {
+          lastVadResetAt = now;
+          resetSilenceTimer();
+        }
+        if (
+          sttMode === "webspeech" &&
+          !webspeechHasResult &&
+          !isTtsSpeaking() &&
+          !turnInFlight &&
+          localSttAvailable
+        ) {
+          if (!webspeechSpeechHeardAt) {
+            webspeechSpeechHeardAt = now;
+          } else if (now - webspeechSpeechHeardAt > 2500) {
+            switchToLocalVad("no-webspeech-results");
+            return;
+          }
+        }
+      } else {
+        el.waveform.classList.remove("vad-speaking");
+        if (
+          sttMode === "webspeech" &&
+          !webspeechHasResult &&
+          webspeechSpeechHeardAt &&
+          !isTtsSpeaking() &&
+          !turnInFlight &&
+          localSttAvailable &&
+          now - webspeechSpeechHeardAt > 3000
+        ) {
+          switchToLocalVad("no-webspeech-results");
+          return;
+        }
+      }
+
+      bars.forEach((bar, idx) => {
+        const val = browserMute ? 0 : freqBuf[idx % freqBuf.length] || 0;
+        bar.style.height = `${Math.max(5, Math.min(22, Math.round(val / 10)))}px`;
+      });
+      vadRafId = requestAnimationFrame(loop);
+    };
+    loop();
   }
 
   function stopMicVisualizer() {
     if (vadRafId) cancelAnimationFrame(vadRafId);
     vadRafId = null;
+    resetVadBuffers();
+    if (vadProcessor) {
+      try {
+        vadProcessor.onaudioprocess = null;
+        vadProcessor.disconnect();
+      } catch {}
+      vadProcessor = null;
+    }
+    if (vadGain) {
+      try {
+        vadGain.disconnect();
+      } catch {}
+      vadGain = null;
+    }
+    if (vadAnalyser) {
+      try {
+        vadAnalyser.disconnect();
+      } catch {}
+      vadAnalyser = null;
+    }
+    if (micSource) {
+      try {
+        micSource.disconnect();
+      } catch {}
+      micSource = null;
+    }
     if (audioCtx) {
       audioCtx.close().catch(() => {});
       audioCtx = null;
@@ -526,58 +1059,63 @@
       micStream.getTracks().forEach((t) => t.stop());
       micStream = null;
     }
+    el.waveform.classList.remove("mic-live", "vad-speaking");
     el.waveform.querySelectorAll("span").forEach((b) => (b.style.height = ""));
   }
 
-  async function toggleBrowserVoice() {
-    if (browserVoiceActive) {
-      browserVoiceActive = false;
-      clearTimeout(silenceTimer);
-      clearTimeout(finalFlushTimer);
-      finalFlushTimer = null;
-      pendingFinalText = "";
-      queuedTurnText = "";
-      if (recognition) {
-        try {
-          recognition.stop();
-        } catch {}
-        recognition = null;
+  function teardownRecognition() {
+    recognitionRunning = false;
+    if (!recognition) return;
+    const old = recognition;
+    recognition = null;
+    old.onstart = null;
+    old.onspeechstart = null;
+    old.onresult = null;
+    old.onerror = null;
+    old.onend = null;
+    try {
+      old.abort();
+    } catch {}
+  }
+
+  function scheduleRecognitionRestart(delayMs = 180, attempt = 0) {
+    clearTimeout(recognitionRestartTimer);
+    if (!browserVoiceActive || browserMute || sttMode !== "webspeech") return;
+    recognitionRestartTimer = setTimeout(() => {
+      if (!browserVoiceActive || browserMute || sttMode !== "webspeech" || recognitionRunning) return;
+      startWebSpeechRecognition(attempt);
+    }, delayMs);
+  }
+
+  function startWebSpeechRecognition(attempt = 0) {
+    if (!browserVoiceActive || browserMute || sttMode !== "webspeech" || !SpeechRecognitionCtor) return;
+    teardownRecognition();
+
+    const rec = new SpeechRecognitionCtor();
+    recognition = rec;
+    rec.continuous = true;
+    rec.interimResults = true;
+    rec.maxAlternatives = 1;
+    rec.lang = "en-US";
+
+    rec.onstart = () => {
+      if (recognition !== rec) return;
+      recognitionRunning = true;
+      webspeechAbortCount = 0;
+      if (browserVoiceActive && !isTtsSpeaking() && !turnInFlight) {
+        setAgentState("listening");
       }
-      if ("speechSynthesis" in window) window.speechSynthesis.cancel();
-      stopMicVisualizer();
-      el.btnBrowserVoice.classList.remove("active-voice");
-      el.btnBrowserVoice.innerHTML = `<span class="dot"></span> Talk Now (Keyless Browser Voice)`;
-      el.btnMute.disabled = true;
-      setAgentState("idle");
-      return;
-    }
+    };
 
-    if (!SpeechRecognitionCtor) {
-      appendTranscript(
-        "assistant",
-        "Web SpeechRecognition is not supported in this browser (use Chrome or Edge for mic input, or type into the turn box below to test the keyless agent).",
-        true
-      );
-      return;
-    }
+    rec.onspeechstart = () => {
+      if (recognition !== rec || browserMute || !browserVoiceActive) return;
+      resetSilenceTimer();
+      interruptSpeech("Barge-in");
+    };
 
-    browserVoiceActive = true;
-    browserMute = false;
-    el.btnBrowserVoice.classList.add("active-voice");
-    el.btnBrowserVoice.innerHTML = `<span class="dot"></span> Stop Browser Voice`;
-    el.btnMute.disabled = false;
-    el.btnMute.textContent = "Mute Mic";
-
-    await startMicVisualizer();
-
-    recognition = new SpeechRecognitionCtor();
-    recognition.continuous = true;
-    recognition.interimResults = true;
-    recognition.lang = "en-US";
-
-
-    recognition.onresult = (event) => {
-      if (browserMute) return;
+    rec.onresult = (event) => {
+      if (recognition !== rec || browserMute || !browserVoiceActive) return;
+      webspeechAbortCount = 0;
       let interim = "";
       let finalText = "";
       for (let i = event.resultIndex; i < event.results.length; i++) {
@@ -588,143 +1126,347 @@
           interim += res[0].transcript;
         }
       }
-      // Drop Maya's own voice coming back through the mic; only real caller speech
-      // can barge in or become a turn.
-      if (interim.trim() && !isLikelyEcho(interim)) {
-        if (normalizeWords(interim).length >= 2) interruptSpeech("Barge-in");
-        appendTranscript("user", `${pendingFinalText} ${interim}`.trim(), false);
-        clearTimeout(silenceTimer);
-        // Caller is still talking: hold back any final text collected so far.
-        if (finalFlushTimer) {
-          clearTimeout(finalFlushTimer);
-          finalFlushTimer = setTimeout(flushPendingFinal, FINAL_MERGE_MS);
-        }
+      if (interim.trim() || finalText.trim()) {
+        webspeechHasResult = true;
+        webspeechSpeechHeardAt = 0;
       }
-      if (finalText.trim() && !isLikelyEcho(finalText)) {
+      if (interim.trim()) {
+        if (isEchoOfAssistant(interim)) return;
+        resetSilenceTimer();
         interruptSpeech("Barge-in");
-        // Chrome often splits one sentence into several final results at short
-        // pauses; merge them so the agent sees "book dentistry tomorrow at 10" as one turn.
-        pendingFinalText = `${pendingFinalText} ${finalText.trim()}`.trim();
-        clearTimeout(finalFlushTimer);
-        finalFlushTimer = setTimeout(flushPendingFinal, FINAL_MERGE_MS);
+        appendTranscript("user", interim.trim(), false);
+      }
+      if (finalText.trim()) {
+        if (isEchoOfAssistant(finalText)) return;
+        webspeechHasResult = false;
+        webspeechSpeechHeardAt = 0;
+        resetSilenceTimer();
+        interruptSpeech("Barge-in");
+        sendBrowserVoiceTurn(finalText.trim(), "speech");
       }
     };
 
-    recognition.onerror = (ev) => {
-      // "no-speech" fires after a few seconds of quiet, often while Maya is still
-      // talking; the 10 s silence timer already handles real silence, so ignore it.
-      if (ev.error !== "no-speech" && ev.error !== "aborted") {
-        appendSystemNote(`Speech recognition error: ${ev.error}`);
+    rec.onerror = (ev) => {
+      if (recognition !== rec || !browserVoiceActive) return;
+      const errCode = ev.error;
+      if (errCode === "no-speech") {
+        if (!webspeechHasResult && webspeechSpeechHeardAt && localSttAvailable && micStream) {
+          switchToLocalVad("no-speech");
+        }
+        return;
+      }
+      if (errCode === "aborted") {
+        webspeechAbortCount += 1;
+        if (webspeechAbortCount >= 3 && localSttAvailable && micStream) {
+          switchToLocalVad("aborted");
+        }
+        return;
+      }
+      if (errCode === "audio-capture") {
+        if (localSttAvailable && micStream) {
+          switchToLocalVad("audio-capture");
+        } else {
+          stopBrowserVoice("⚠ No microphone detected. Check audio/site permissions.");
+        }
+        return;
+      }
+      if (errCode === "not-allowed") {
+        stopBrowserVoice("⚠ Microphone permission denied or no microphone detected. Check audio/site permissions.");
+        return;
+      }
+      if (errCode === "network" || errCode === "service-not-allowed" || errCode === "language-not-supported") {
+        switchToLocalVad(errCode);
       }
     };
 
-    recognition.onend = () => {
-      if (browserVoiceActive && !browserMute) {
-        try {
-          recognition.start();
-        } catch {}
+    rec.onend = () => {
+      if (recognition !== rec) return;
+      recognitionRunning = false;
+      if (browserVoiceActive && !browserMute && sttMode === "webspeech") {
+        scheduleRecognitionRestart(180, 0);
       }
     };
 
     try {
-      recognition.start();
-      const greeting = "Hi, I'm Maya from PulseCare Clinic. Ask me for open slots, or say a booking ID.";
-      appendTranscript("assistant", greeting, true);
-      await speakBrowserText(greeting);
-      setAgentState("listening");
-      resetSilenceTimer();
+      rec.start();
     } catch (err) {
-      appendSystemNote(`Microphone start failed: ${err.message}`);
+      if (recognition !== rec) return;
+      if (err && err.name === "InvalidStateError" && attempt < 5) {
+        scheduleRecognitionRestart(300, attempt + 1);
+      } else if (localSttAvailable && micStream) {
+        switchToLocalVad(err?.message || err?.name || "start-failed");
+      } else {
+        appendSystemNote(`⚠ Voice recognition restart failed: ${err?.message || err}`);
+      }
     }
   }
 
-  // ---- LiveKit + Groq WebRTC Voice Mode ----
-  async function connectLiveKit() {
-    if (room) {
-      await room.disconnect();
-      room = null;
-      el.btnConnect.classList.remove("connected");
-      el.btnConnect.innerHTML = `<span class="dot"></span> Connect LiveKit Voice`;
-      el.btnMute.disabled = true;
-      setAgentState("idle");
+  function switchToLocalVad(reason) {
+    clearTimeout(recognitionRestartTimer);
+    teardownRecognition();
+    if (!localSttAvailable) {
+      stopBrowserVoice(`⚠ Browser SpeechRecognition ${reason} error and no offline STT backend is available. Use the text turn box below.`);
+      return;
+    }
+    if (!micStream) {
+      stopBrowserVoice(`⚠ Microphone stream unavailable for Local VAD after SpeechRecognition ${reason} error.`);
+      return;
+    }
+    sttMode = "local-vad";
+    resetVadBuffers();
+    appendSystemNote(`🎙 Switched to Local Mic VAD + Offline Speech Recognition (${reason} bypass). Speak normally!`);
+    if (!isTtsSpeaking() && !turnInFlight) {
+      setAgentState("listening");
+    }
+    resetSilenceTimer();
+  }
+
+  function stopBrowserVoice(reasonNote = "") {
+    browserVoiceActive = false;
+    browserMute = false;
+    webspeechAbortCount = 0;
+    webspeechHasResult = false;
+    webspeechSpeechHeardAt = 0;
+    clearTimeout(silenceTimer);
+    clearTimeout(recognitionRestartTimer);
+    if (interimUserMsg) {
+      interimUserMsg.remove();
+      interimUserMsg = null;
+    }
+    teardownRecognition();
+    cancelSpeechSynthesis();
+    stopMicVisualizer();
+    el.btnBrowserVoice.classList.remove("active-voice");
+    el.btnBrowserVoice.innerHTML = `<span class="dot"></span> Talk Now (Keyless Browser Voice)`;
+    el.btnMute.disabled = true;
+    el.btnMute.textContent = "Mute Mic";
+    setAgentState("idle");
+    if (reasonNote) {
+      appendSystemNote(reasonNote);
+    }
+  }
+
+  async function toggleBrowserVoice() {
+    if (browserVoiceActive) {
+      stopBrowserVoice();
       return;
     }
 
-    const tokenResp = await fetch("/api/livekit-token", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        room_name: el.roomName.value.trim() || "pulsecare-clinic-room",
-        participant_name: el.patientName.value.trim() || "Patient",
-      }),
-    });
-    const tokenData = await tokenResp.json();
-    if (!tokenData.configured) {
+    if (room) {
+      await connectLiveKit();
+    }
+
+    if (!SpeechRecognitionCtor && !localSttAvailable) {
       appendTranscript(
         "assistant",
-        "LiveKit credentials are not configured in .env yet. Click 'Talk Now (Keyless Browser Voice)' to speak immediately with zero API keys, or add LIVEKIT_*, GROQ_API_KEY, and CARTESIA_API_KEY to .env.",
+        "Neither Web SpeechRecognition nor offline backend STT is available here. Use the turn box below to test the keyless agent.",
         true
       );
       return;
     }
 
-    const LiveKit = window.LivekitClient;
-    room = new LiveKit.Room({ adaptiveStream: true, dynacast: true });
+    browserVoiceActive = true;
+    browserMute = false;
+    webspeechAbortCount = 0;
+    webspeechHasResult = false;
+    webspeechSpeechHeardAt = 0;
+    sttMode = SpeechRecognitionCtor ? "webspeech" : "local-vad";
+    el.btnBrowserVoice.classList.add("active-voice");
+    el.btnBrowserVoice.innerHTML = `<span class="dot"></span> Stop Browser Voice`;
+    el.btnMute.disabled = false;
+    el.btnMute.textContent = "Mute Mic";
 
-    room.on(LiveKit.RoomEvent.TrackSubscribed, (track) => {
-      if (track.kind === LiveKit.Track.Kind.Audio) {
-        const audioEl = track.attach();
-        el.remoteAudioContainer.appendChild(audioEl);
-      }
-    });
+    try {
+      await startMicVisualizer();
+    } catch (err) {
+      stopBrowserVoice(`⚠ Microphone access failed: ${err.message}. Allow microphone permission and try again.`);
+      return;
+    }
+    if (!browserVoiceActive) return;
 
-    room.on(LiveKit.RoomEvent.DataReceived, (payload, _participant, _kind, topic) => {
-      if (topic !== TELEMETRY_TOPIC) return;
+    if (sttMode === "webspeech") {
+      startWebSpeechRecognition(0);
+    } else {
+      appendSystemNote("🎙 Local Mic VAD + Offline Speech Recognition active. Speak into your microphone!");
+      setAgentState("listening");
+      resetSilenceTimer();
+    }
+
+    const greeting = "Hi, I'm Maya from PulseCare Clinic. Ask me for open slots, or say a booking ID.";
+    appendTranscript("assistant", greeting, true);
+    await speakBrowserText(greeting);
+  }
+
+  // ---- LiveKit + Groq WebRTC Voice Mode ----
+  async function connectLiveKit() {
+    if (livekitConnecting) return;
+
+    if (room) {
+      el.btnConnect.disabled = true;
       try {
-        const msg = JSON.parse(new TextDecoder().decode(payload));
-        if (msg.type === "agent_state") {
-          setAgentState(msg.new_state);
-        } else if (msg.type === "barge_in") {
-          appendSystemNote("⚡ Barge-in detected: caller interrupted agent");
-        } else if (msg.type === "transcript") {
-          appendTranscript(msg.role, msg.text, msg.is_final);
-        } else if (msg.type === "tool_call") {
-          appendToolCard(msg);
-          refreshSchedule();
-        } else if (msg.type === "latency_turn") {
-          recordLatencyTurn(msg, "LiveKit + Groq WebRTC");
-        }
-      } catch (err) {
-        console.error("Failed to parse telemetry:", err);
+        await room.disconnect();
+      } finally {
+        room = null;
+        el.remoteAudioContainer.innerHTML = "";
+        el.btnConnect.classList.remove("connected");
+        el.btnConnect.innerHTML = `<span class="dot"></span> Connect LiveKit Voice`;
+        el.btnConnect.disabled = false;
+        el.btnMute.disabled = true;
+        setAgentState("idle");
       }
-    });
+      return;
+    }
 
-    room.on(LiveKit.RoomEvent.Disconnected, () => {
+    if (browserVoiceActive) {
+      stopBrowserVoice();
+    }
+
+    const LiveKit = window.LivekitClient;
+    if (!LiveKit) {
+      appendSystemNote("⚠ LiveKit client SDK failed to load. Check network access or use Keyless Browser Voice.");
+      return;
+    }
+
+    livekitConnecting = true;
+    el.btnConnect.disabled = true;
+    el.btnConnect.innerHTML = `<span class="dot"></span> Connecting...`;
+    let candidateRoom = null;
+
+    try {
+      const tokenResp = await fetch("/api/livekit-token", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          room_name: el.roomName.value.trim() || "pulsecare-clinic-room",
+          participant_name: el.patientName.value.trim() || "Patient",
+        }),
+      });
+      if (!tokenResp.ok) {
+        throw new Error(`Token request failed (${tokenResp.status})`);
+      }
+      const tokenData = await tokenResp.json();
+      if (!tokenData.configured) {
+        appendTranscript(
+          "assistant",
+          "LiveKit credentials are not configured in .env yet. Click 'Talk Now (Keyless Browser Voice)' to speak immediately with zero API keys, or add LIVEKIT_*, GROQ_API_KEY, and CARTESIA_API_KEY to .env.",
+          true
+        );
+        return;
+      }
+
+      candidateRoom = new LiveKit.Room({ adaptiveStream: true, dynacast: true });
+
+      candidateRoom.on(LiveKit.RoomEvent.TrackSubscribed, (track) => {
+        if (track.kind === LiveKit.Track.Kind.Audio) {
+          const audioEl = track.attach();
+          audioEl.autoplay = true;
+          el.remoteAudioContainer.appendChild(audioEl);
+          audioEl.play().catch(() => {});
+        }
+      });
+
+      candidateRoom.on(LiveKit.RoomEvent.TrackUnsubscribed, (track) => {
+        if (track.kind === LiveKit.Track.Kind.Audio) {
+          track.detach().forEach((node) => node.remove());
+        }
+      });
+
+      candidateRoom.on(LiveKit.RoomEvent.DataReceived, (payload, _participant, _kind, topic) => {
+        if (topic !== TELEMETRY_TOPIC) return;
+        try {
+          const msg = JSON.parse(new TextDecoder().decode(payload));
+          if (msg.type === "agent_state") {
+            setAgentState(msg.new_state);
+          } else if (msg.type === "barge_in") {
+            appendSystemNote("⚡ Barge-in detected: caller interrupted agent");
+          } else if (msg.type === "transcript") {
+            appendTranscript(msg.role, msg.text, msg.is_final);
+          } else if (msg.type === "tool_call") {
+            appendToolCard(msg);
+            refreshSchedule();
+          } else if (msg.type === "latency_turn") {
+            recordLatencyTurn(msg, "LiveKit + Groq WebRTC");
+          }
+        } catch (err) {
+          console.error("Failed to parse telemetry:", err);
+        }
+      });
+
+      candidateRoom.on(LiveKit.RoomEvent.Disconnected, (reason) => {
+        if (room !== candidateRoom) return;
+        room = null;
+        el.remoteAudioContainer.innerHTML = "";
+        el.btnConnect.classList.remove("connected");
+        el.btnConnect.innerHTML = `<span class="dot"></span> Connect LiveKit Voice`;
+        el.btnConnect.disabled = false;
+        el.btnMute.disabled = true;
+        setAgentState("idle");
+        if (reason && reason !== LiveKit.DisconnectReason?.CLIENT_INITIATED) {
+          appendSystemNote(`LiveKit disconnected (${reason}).`);
+        }
+      });
+
+      await candidateRoom.connect(tokenData.url, tokenData.token);
+      room = candidateRoom;
+
+      if (typeof room.startAudio === "function") {
+        await room.startAudio().catch(() => {});
+      }
+
+      try {
+        await room.localParticipant.setMicrophoneEnabled(true);
+      } catch (micErr) {
+        appendSystemNote(`⚠ Connected to LiveKit, but microphone could not be enabled: ${micErr.message}`);
+      }
+
+      el.btnConnect.classList.add("connected");
+      el.btnConnect.innerHTML = `<span class="dot"></span> Disconnect`;
+      el.btnMute.disabled = false;
+      isMuted = false;
+      el.btnMute.textContent = "Mute Mic";
+      setAgentState("listening");
+      appendSystemNote(`🔊 Connected to LiveKit room "${tokenData.room_name}".`);
+    } catch (err) {
+      if (candidateRoom) {
+        try {
+          await candidateRoom.disconnect();
+        } catch {}
+      }
       room = null;
       el.btnConnect.classList.remove("connected");
       el.btnConnect.innerHTML = `<span class="dot"></span> Connect LiveKit Voice`;
       el.btnMute.disabled = true;
       setAgentState("idle");
-    });
-
-    await room.connect(tokenData.url, tokenData.token);
-    await room.localParticipant.setMicrophoneEnabled(true);
-    el.btnConnect.classList.add("connected");
-    el.btnConnect.innerHTML = `<span class="dot"></span> Disconnect`;
-    el.btnMute.disabled = false;
-    isMuted = false;
-    el.btnMute.textContent = "Mute Mic";
-    setAgentState("listening");
+      appendSystemNote(`⚠ LiveKit connection failed: ${err.message}`);
+    } finally {
+      livekitConnecting = false;
+      el.btnConnect.disabled = false;
+      if (!room) {
+        el.btnConnect.innerHTML = `<span class="dot"></span> Connect LiveKit Voice`;
+      }
+    }
   }
 
   async function toggleMute() {
     if (browserVoiceActive) {
       browserMute = !browserMute;
       el.btnMute.textContent = browserMute ? "Unmute Mic" : "Mute Mic";
-      if (browserMute && recognition) {
-        try { recognition.stop(); } catch {}
-      } else if (!browserMute && recognition) {
-        try { recognition.start(); } catch {}
+      if (micStream) {
+        micStream.getAudioTracks().forEach((t) => {
+          t.enabled = !browserMute;
+        });
+      }
+      if (browserMute) {
+        clearTimeout(silenceTimer);
+        clearTimeout(recognitionRestartTimer);
+        if (recognition && recognitionRunning) {
+          try {
+            recognition.stop();
+          } catch {}
+        }
+      } else {
+        scheduleRecognitionRestart();
+        resetSilenceTimer();
       }
       return;
     }
@@ -881,9 +1623,13 @@
     const text = el.voiceTextInput.value.trim();
     if (!text) return;
     el.voiceTextInput.value = "";
+    if (room) {
+      appendSystemNote("LiveKit voice call is active — speak into your microphone or disconnect to use the keyless text turn box.");
+      return;
+    }
     interruptSpeech("Barge-in");
     await sendBrowserVoiceTurn(text, "speech");
-    if (!browserVoiceActive) setAgentState("idle");
+    if (!browserVoiceActive && !isTtsSpeaking()) setAgentState("idle");
   });
   el.btnReset.addEventListener("click", async () => {
     latestBookingId = null;

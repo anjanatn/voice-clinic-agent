@@ -3,17 +3,19 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import secrets
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import AsyncIterator
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import db, voice_engine
+from . import db, local_speech, voice_engine
 from .models import (
     Appointment,
     BookAppointmentRequest,
@@ -22,6 +24,8 @@ from .models import (
     LiveKitTokenResponse,
     RescheduleAppointmentRequest,
     TimeSlot,
+    VoiceAudioResponse,
+    VoiceTtsRequest,
     VoiceTurnRequest,
     VoiceTurnResponse,
 )
@@ -49,7 +53,10 @@ async def _broadcast_event(event_type: str, payload: dict) -> None:
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     db.init_db()
-    yield
+    try:
+        yield
+    finally:
+        local_speech.close_worker_sync()
 
 
 app = FastAPI(
@@ -58,6 +65,9 @@ app = FastAPI(
     version="1.0.0",
     lifespan=lifespan,
 )
+
+if os.getenv("VERCEL"):
+    db.init_db()
 
 app.add_middleware(
     CORSMiddleware,
@@ -107,8 +117,10 @@ def health() -> dict:
         "groq_configured": groq_ready,
         "tts_provider": tts_provider,
         "tts_configured": tts_ready,
+        "local_stt_available": groq_ready or local_speech.local_sapi_supported(),
+        "local_tts_available": local_speech.local_sapi_supported(),
         "stt_model": os.getenv("GROQ_STT_MODEL", "whisper-large-v3-turbo"),
-        "llm_model": os.getenv("GROQ_LLM_MODEL", "llama-3.3-70b-versatile"),
+        "llm_model": os.getenv("GROQ_LLM_MODEL", "openai/gpt-oss-20b"),
     }
 
 
@@ -224,6 +236,61 @@ async def handle_voice_turn(payload: VoiceTurnRequest) -> VoiceTurnResponse:
     return VoiceTurnResponse(**result)
 
 
+@app.post("/api/voice/audio", response_model=VoiceAudioResponse)
+async def handle_voice_audio(
+    request: Request,
+    session_id: str = Query(default="browser-default"),
+    patient_name: str = Query(default=""),
+) -> VoiceAudioResponse:
+    wav_bytes = await request.body()
+    if len(wav_bytes) < 44:
+        raise HTTPException(status_code=400, detail="Empty or invalid WAV audio payload.")
+
+    t_stt = time.perf_counter()
+    try:
+        transcript, stt_provider = await local_speech.transcribe_wav_bytes(wav_bytes)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    stt_ms = round((time.perf_counter() - t_stt) * 1000.0, 1)
+
+    if not transcript.strip():
+        return VoiceAudioResponse(
+            transcript="",
+            stt_provider=stt_provider,
+            stt_ms=stt_ms,
+            reply="",
+            tool_events=[],
+            tool_total_ms=0.0,
+            server_ms=0.0,
+            awaiting_confirmation=False,
+            schedule_changed=False,
+        )
+
+    result = voice_engine.process_voice_turn(
+        session_id=session_id,
+        transcript=transcript,
+        event="speech",
+        patient_name=patient_name,
+    )
+    if result["schedule_changed"]:
+        await _broadcast_event("schedule_updated", {"action": "voice_audio"})
+    return VoiceAudioResponse(
+        transcript=transcript,
+        stt_provider=stt_provider,
+        stt_ms=stt_ms,
+        **result,
+    )
+
+
+@app.post("/api/voice/tts")
+async def handle_voice_tts(payload: VoiceTtsRequest) -> Response:
+    try:
+        wav_bytes = await local_speech.synthesize_wav_bytes(payload.text)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return Response(content=wav_bytes, media_type="audio/wav")
+
+
 @app.get("/api/events")
 async def schedule_events() -> StreamingResponse:
     queue: asyncio.Queue[str] = asyncio.Queue(maxsize=32)
@@ -267,9 +334,12 @@ def create_livekit_token(payload: LiveKitTokenRequest) -> LiveKitTokenResponse:
 
     from livekit import api as lk_api
 
+    slug = "-".join(payload.participant_name.lower().split()) or "patient"
+    identity = f"patient-{slug}-{secrets.token_hex(3)}"
+
     token = (
         lk_api.AccessToken(lk_key, lk_secret)
-        .with_identity(f"patient-{payload.participant_name.lower().replace(' ', '-')}")
+        .with_identity(identity)
         .with_name(payload.participant_name)
         .with_grants(
             lk_api.VideoGrants(

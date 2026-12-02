@@ -32,6 +32,8 @@ def get_db_path() -> Path:
     env_path = os.getenv("CLINIC_DB_PATH")
     if env_path:
         return Path(env_path)
+    if os.getenv("VERCEL"):
+        return Path("/tmp/clinic.db")
     return DEFAULT_DB_PATH
 
 
@@ -151,6 +153,21 @@ def list_doctors(db_path: Path | None = None) -> list[Doctor]:
         return [Doctor(**dict(row)) for row in rows]
 
 
+def normalize_specialty_filter(specialty: str | None) -> str | None:
+    if not specialty:
+        return None
+    val = specialty.strip().lower()
+    if any(k in val for k in ("dent", "tooth", "teeth")):
+        return "Dentistry"
+    if any(k in val for k in ("derm", "skin", "rash")):
+        return "Dermatology"
+    if any(k in val for k in ("ped", "child", "kid")):
+        return "Pediatrics"
+    if any(k in val for k in ("general", "medicine", "medic", "physician", "primary", "physical", "checkup")):
+        return "General Medicine"
+    return specialty.strip()
+
+
 def query_slots(
     specialty: str | None = None,
     doctor_name: str | None = None,
@@ -159,14 +176,15 @@ def query_slots(
     db_path: Path | None = None,
 ) -> list[TimeSlot]:
     resolved_date = resolve_date_alias(date)
+    normalized_specialty = normalize_specialty_filter(specialty)
     clauses: list[str] = []
     params: list[object] = []
 
     if not include_booked:
         clauses.append("s.is_booked = 0")
-    if specialty:
+    if normalized_specialty:
         clauses.append("LOWER(d.specialty) LIKE ?")
-        params.append(f"%{specialty.strip().lower()}%")
+        params.append(f"%{normalized_specialty.lower()}%")
     if doctor_name:
         clauses.append("LOWER(d.name) LIKE ?")
         params.append(f"%{doctor_name.strip().lower()}%")

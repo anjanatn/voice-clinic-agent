@@ -79,3 +79,13 @@ class VoiceTurnResponse(BaseModel):
     awaiting_confirmation: bool
     schedule_changed: bool
 
+
+class VoiceAudioResponse(VoiceTurnResponse):
+    transcript: str = ""
+    stt_provider: str = ""
+    stt_ms: float = 0.0
+
+
+class VoiceTtsRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=1000)
+

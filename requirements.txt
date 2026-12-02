@@ -1,4 +1,4 @@
-livekit-agents[silero,groq,cartesia,deepgram]>=1.9,<2
+livekit-agents[silero,groq,cartesia,deepgram]~=1.0
 livekit-api
 fastapi
 uvicorn[standard]

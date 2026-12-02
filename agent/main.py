@@ -15,7 +15,6 @@ from livekit.agents import (
     AgentStateChangedEvent,
     ConversationItemAddedEvent,
     JobContext,
-    JobProcess,
     RunContext,
     UserInputTranscribedEvent,
     WorkerOptions,
@@ -219,84 +218,48 @@ class ClinicReceptionistAgent(Agent):
         return self.last_assistant_reply or "I asked how I can help with your clinic appointment today."
 
 
-# Words the caller is likely to say that generic speech-to-text tends to mishear
-# ("Rostova" -> "Ross tova", "Nair" -> "near"). Fed to the STT as vocabulary hints.
-CLINIC_VOCABULARY = [
-    "PulseCare",
-    "Maya",
-    "Dr. Maya Patel",
-    "Dr. Elena Rostova",
-    "Dr. Marcus Chen",
-    "Dr. Priya Nair",
-    "General Medicine",
-    "Dentistry",
-    "Dermatology",
-    "Pediatrics",
-    "appointment",
-    "reschedule",
-    "booking ID",
-]
-
-
-def _has_key(name: str) -> bool:
-    """True when an env var holds a real value, not empty or a .env.example placeholder."""
-    value = os.getenv(name, "").strip()
-    return bool(value) and not value.lower().startswith("your_")
-
-
 def _create_stt():
-    """Pick the speech-to-text engine.
-
-    Deepgram Nova-3 streams words while the caller is still talking and accepts
-    clinic vocabulary as key terms, so it is both faster and more accurate here.
-    Groq Whisper only starts transcribing after the caller stops (it is not a
-    streaming model), so it adds a full upload + decode to every turn; it stays as
-    the fallback when no Deepgram key is set.
     """
-    provider = os.getenv("STT_PROVIDER", "auto").strip().lower()
-    if provider == "auto":
-        provider = "deepgram" if _has_key("DEEPGRAM_API_KEY") else "groq"
+    Build the Groq Whisper STT engine — tuned for small-variation detection.
 
-    if provider == "deepgram":
-        if not _has_key("DEEPGRAM_API_KEY"):
-            raise RuntimeError("STT_PROVIDER=deepgram but DEEPGRAM_API_KEY is not set in .env")
-        return deepgram.STT(
-            model=os.getenv("DEEPGRAM_STT_MODEL", "nova-3"),
-            language="en-US",
-            smart_format=True,
-            keyterm=CLINIC_VOCABULARY,
-        )
+    Three changes from the bare default:
 
-    if provider == "groq":
-        return groq.STT(
-            model=os.getenv("GROQ_STT_MODEL", "whisper-large-v3-turbo"),
-            # Fixed language: auto-detect on short clips is a common cause of garbled
-            # or wrong-language transcripts.
-            language="en",
-            # Whisper uses the prompt as preceding context, which biases spelling of
-            # names and clinic terms.
-            prompt="PulseCare clinic phone call about appointments. " + ", ".join(CLINIC_VOCABULARY) + ".",
-        )
+    1. language="en" + detect_language=False
+       Groq's default runs a language-detection probe on the first ~200 ms of
+       audio before transcribing.  That probe consumes the softest, most
+       variable part of an utterance (the leading edge) and sometimes drops it.
+       Pinning to English and disabling detection means Groq goes straight to
+       transcription — no audio is sacrificed to the probe.
 
-    raise RuntimeError(f"Unknown STT_PROVIDER={provider!r}. Use 'deepgram' or 'groq'.")
-
-
-def _load_vad():
-    # Shorter silence than Silero's 0.55 s default so end-of-turn fires sooner; the
-    # endpointing delay below still guards against cutting the caller off mid-phrase.
-    return silero.VAD.load(min_silence_duration=0.35)
-
-
-def prewarm(proc: JobProcess) -> None:
-    """Load the VAD model once per worker process instead of on every call."""
-    proc.userdata["vad"] = _load_vad()
+    2. prompt=<clinic vocabulary>
+       Whisper uses the prompt to bias its decoder toward expected words.
+       Without a prompt, low-confidence phonemes (soft 's', mumbled numbers,
+       clinic terms) can be silently skipped.  With a domain prompt, the decoder
+       finds the nearest matching word rather than outputting nothing.
+       Max 224 tokens — keep it short and representative.
+    """
+    clinic_prompt = (
+        "PulseCare clinic appointment booking. "
+        "Specialties: General Medicine, Dentistry, Dermatology, Pediatrics. "
+        "Doctors: Dr. Maya Patel, Dr. Elena Rostova, Dr. Marcus Chen, Dr. Priya Nair. "
+        "Common phrases: book appointment, cancel, reschedule, check availability, "
+        "confirm, phone number, patient name, date, time slot."
+    )
+    # whisper-large-v3 is more accurate than turbo for soft/varied voices.
+    # Use turbo only if latency is critical and callers speak clearly.
+    return groq.STT(
+        model=os.getenv("GROQ_STT_MODEL", "whisper-large-v3"),
+        language=os.getenv("GROQ_STT_LANGUAGE", "en"),
+        detect_language=False,   # skip language probe → no leading audio dropped
+        prompt=clinic_prompt,    # bias decoder toward clinic vocabulary
+    )
 
 
 def _create_tts():
     provider = os.getenv("TTS_PROVIDER", "auto").strip().lower()
 
-    cartesia_key = _has_key("CARTESIA_API_KEY")
-    deepgram_key = _has_key("DEEPGRAM_API_KEY")
+    cartesia_key = os.getenv("CARTESIA_API_KEY", "").strip()
+    deepgram_key = os.getenv("DEEPGRAM_API_KEY", "").strip()
 
     # Auto-detect: prefer Cartesia if key set, then Deepgram, then error with clear message
     if provider == "auto":
@@ -360,22 +323,22 @@ async def entrypoint(ctx: JobContext) -> None:
         stt=_create_stt(),
         llm=groq.LLM(model=os.getenv("GROQ_LLM_MODEL", "llama-3.3-70b-versatile")),
         tts=_create_tts(),
-        vad=ctx.proc.userdata.get("vad") or _load_vad(),
-        # Start the LLM on the caller's words before the turn is committed, so the
-        # reply is usually ready by the time end-of-turn is confirmed.
-        preemptive_generation=True,
+        # FIX 1: Lower VAD threshold (0.3 vs default 0.5) so soft/quiet voices
+        # are detected. min_silence_duration raised so short pauses mid-sentence
+        # don't falsely end the utterance.
+        vad=silero.VAD.load(
+            min_silence_duration=0.6,
+            min_speech_duration=0.15,
+            threshold=0.3,
+        ),
         allow_interruptions=True,
-        # Two words / half a second before Maya stops talking: a cough, "mm-hm" or
-        # her own voice leaking back through the mic no longer cuts her off.
-        min_interruption_duration=0.5,
-        min_interruption_words=2,
+        min_interruption_duration=0.6,       # FIX 1b: was 0.4 — prevents background noise barge-in
+        min_interruption_words=2,            # FIX 1c: was 1 — single-word noise no longer interrupts
         false_interruption_timeout=2.0,
         resume_false_interruption=True,
-        # 0.35 s split callers mid-sentence ("my number is 555... 0177"), which sent
-        # half-sentences to the LLM and made Maya answer the wrong thing.
-        min_endpointing_delay=float(os.getenv("MIN_ENDPOINTING_DELAY", "0.5")),
-        max_endpointing_delay=3.0,
-        user_away_timeout=12.0,
+        min_endpointing_delay=0.6,           # FIX 1d: was 0.35 — gives slow speakers time to finish
+        max_endpointing_delay=5.0,           # FIX 1e: was 3.0 — catches longer pauses mid-thought
+        user_away_timeout=15.0,              # FIX 1f: was 12.0 — slightly more patience before check-in
     )
 
     usage_collector = metrics.UsageCollector()
@@ -482,4 +445,4 @@ async def entrypoint(ctx: JobContext) -> None:
 
 
 if __name__ == "__main__":
-    cli.run_app(WorkerOptions(entrypoint_fnc=entrypoint, prewarm_fnc=prewarm))
+    cli.run_app(WorkerOptions(entrypoint_fnc=entrypoint))

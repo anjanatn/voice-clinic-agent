@@ -24,33 +24,63 @@ WORD_DIGITS = {
 
 SPECIALTY_KEYWORDS = {
     "dentist": "Dentistry",
+    "dentists": "Dentistry",
     "dental": "Dentistry",
     "dentistry": "Dentistry",
-    "dentists": "Dentistry",
     "tooth": "Dentistry",
     "teeth": "Dentistry",
+    "toothache": "Dentistry",
+    "cavity": "Dentistry",
     "cleaning": "Dentistry",
     "rostova": "Dentistry",
-    "rostov": "Dentistry",
     "skin": "Dermatology",
     "derm": "Dermatology",
+    "derma": "Dermatology",
     "dermatology": "Dermatology",
     "dermatologist": "Dermatology",
+    "dermatologists": "Dermatology",
+    "dermatologic": "Dermatology",
     "rash": "Dermatology",
+    "acne": "Dermatology",
+    "eczema": "Dermatology",
+    "allergy": "Dermatology",
+    "allergies": "Dermatology",
     "chen": "Dermatology",
     "child": "Pediatrics",
+    "children": "Pediatrics",
     "kid": "Pediatrics",
     "kids": "Pediatrics",
-    "children": "Pediatrics",
+    "baby": "Pediatrics",
+    "infant": "Pediatrics",
+    "toddler": "Pediatrics",
     "pediatric": "Pediatrics",
     "pediatrics": "Pediatrics",
     "pediatrician": "Pediatrics",
+    "pediatricians": "Pediatrics",
+    "peds": "Pediatrics",
     "nair": "Pediatrics",
     "general": "General Medicine",
     "medicine": "General Medicine",
+    "medical": "General Medicine",
+    "physician": "General Medicine",
+    "primary": "General Medicine",
+    "gp": "General Medicine",
+    "fever": "General Medicine",
+    "cold": "General Medicine",
+    "flu": "General Medicine",
     "physical": "General Medicine",
     "checkup": "General Medicine",
     "patel": "General Medicine",
+}
+
+DOCTOR_KEYWORDS = {
+    "rostova": ("Dr. Elena Rostova", "Dentistry"),
+    "elena": ("Dr. Elena Rostova", "Dentistry"),
+    "chen": ("Dr. Marcus Chen", "Dermatology"),
+    "marcus": ("Dr. Marcus Chen", "Dermatology"),
+    "nair": ("Dr. Priya Nair", "Pediatrics"),
+    "priya": ("Dr. Priya Nair", "Pediatrics"),
+    "patel": ("Dr. Maya Patel", "General Medicine"),
 }
 
 
@@ -59,11 +89,13 @@ class VoiceSessionState:
     session_id: str
     default_patient_name: str = ""
     pending_specialty: str | None = None
+    pending_doctor: str | None = None
     pending_date: str | None = None
     pending_slot: dict[str, Any] | None = None
     pending_name: str | None = None
     pending_phone: str | None = None
     pending_reason: str | None = None
+    awaiting_patient_name: bool = False
     awaiting_booking_confirmation: bool = False
     awaiting_cancel_booking_id: str | None = None
     offered_slots: list[dict[str, Any]] = field(default_factory=list)
@@ -134,6 +166,16 @@ def _extract_specialty(text: str) -> str | None:
     return None
 
 
+def _extract_doctor(text: str) -> tuple[str | None, str | None]:
+    lowered = text.lower()
+    if re.search(r"\b(?:(?:dr\.?|doctor)\s+maya|maya\s+patel)\b", lowered):
+        return "Dr. Maya Patel", "General Medicine"
+    for kw, (doc_name, specialty) in DOCTOR_KEYWORDS.items():
+        if re.search(rf"\b{re.escape(kw)}\b", lowered):
+            return doc_name, specialty
+    return None, None
+
+
 def _extract_date(text: str) -> str | None:
     lowered = text.lower()
     if "today" in lowered:
@@ -162,38 +204,172 @@ def _extract_date(text: str) -> str | None:
     return None
 
 
-def _extract_time_preference(text: str) -> str | None:
-    match = re.search(r"\b(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)?\b", text.lower())
-    if not match:
-        return None
-    hour = int(match.group(1))
-    minute = int(match.group(2) or "0")
-    ampm = (match.group(3) or "").replace(".", "")
+WORD_HOURS = {
+    "one": 1,
+    "two": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+    "six": 6,
+    "seven": 7,
+    "eight": 8,
+    "nine": 9,
+    "ten": 10,
+    "eleven": 11,
+    "twelve": 12,
+}
+
+WORD_MINUTES = {
+    "o'clock": 0,
+    "oclock": 0,
+    "fifteen": 15,
+    "thirty": 30,
+    "forty-five": 45,
+    "forty five": 45,
+}
+
+
+def _normalize_hour(hour: int, ampm: str) -> int:
     if ampm == "pm" and hour < 12:
-        hour += 12
-    elif ampm == "am" and hour == 12:
-        hour = 0
-    elif not ampm and 1 <= hour <= 6:
-        hour += 12
-    if 0 <= hour <= 23 and 0 <= minute <= 59:
-        return f"{hour:02d}:{minute:02d}"
+        return hour + 12
+    if ampm == "am" and hour == 12:
+        return 0
+    if not ampm and 1 <= hour <= 6:
+        return hour + 12
+    return hour
+
+
+def _extract_time_preference(text: str) -> str | None:
+    lowered = text.lower()
+
+    # 1. Explicit numeric time: "9 AM", "9:30 p.m.", "14:00", "at 2", "9 o'clock"
+    numeric_patterns = [
+        r"\b(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?|o'?\s*clock)\b",
+        r"\b(\d{1,2}):(\d{2})\b",
+        r"\b(?:at|around|for)\s+(\d{1,2})(?::(\d{2}))?\b",
+    ]
+    for pat in numeric_patterns:
+        match = re.search(pat, lowered)
+        if not match:
+            continue
+        hour = int(match.group(1))
+        minute = int(match.group(2) or "0")
+        ampm = (match.group(3) if match.lastindex and match.lastindex >= 3 and match.group(3) else "").replace(".", "")
+        if "clock" in ampm:
+            ampm = ""
+        hour = _normalize_hour(hour, ampm)
+        if 0 <= hour <= 23 and 0 <= minute <= 59:
+            return f"{hour:02d}:{minute:02d}"
+
+    # 2. Spoken word time: "nine am", "nine thirty", "two thirty pm", "at ten"
+    hour_words = "|".join(WORD_HOURS.keys())
+    min_words = "|".join(re.escape(k) for k in WORD_MINUTES.keys())
+    spoken_pat = (
+        rf"(?:\b(?:at|around|for)\s+)?\b({hour_words})\b"
+        rf"(?:\s+({min_words}))?"
+        rf"(?:\s*(a\.?m\.?|p\.?m\.?))?\b"
+    )
+    for match in re.finditer(spoken_pat, lowered):
+        has_time_cue = bool(match.group(2) or match.group(3) or re.match(r"^(?:at|around|for)\b", match.group(0)))
+        if not has_time_cue:
+            continue
+        hour = WORD_HOURS[match.group(1)]
+        minute = WORD_MINUTES.get(match.group(2) or "", 0)
+        ampm = (match.group(3) or "").replace(".", "")
+        hour = _normalize_hour(hour, ampm)
+        if 0 <= hour <= 23 and 0 <= minute <= 59:
+            return f"{hour:02d}:{minute:02d}"
+
     return None
 
 
 def _extract_name(text: str) -> str | None:
+    stopwords = {
+        "a",
+        "an",
+        "the",
+        "and",
+        "or",
+        "but",
+        "my",
+        "phone",
+        "number",
+        "is",
+        "at",
+        "on",
+        "in",
+        "for",
+        "with",
+        "dental",
+        "dentistry",
+        "dermatology",
+        "pediatrics",
+        "general",
+        "medicine",
+        "tomorrow",
+        "today",
+        "checkup",
+        "cleaning",
+        "slot",
+        "appointment",
+        "booking",
+        "dr",
+        "doctor",
+        "maya",
+        "patel",
+        "elena",
+        "rostova",
+        "marcus",
+        "chen",
+        "priya",
+        "nair",
+        "dentist",
+        "dermatologist",
+        "pediatric",
+        "pediatrics",
+        "derm",
+        "today",
+        "tomorrow",
+    }
     patterns = [
-        r"(?:my name is|name is|this is|i am|i'm|under|for)\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,2})",
-        r"(?:my name is|name is|this is|i am|i'm|under)\s+([a-z]+(?:\s+[a-z]+){1,2})",
+        r"(?:my name is|patient name is|patient is|name is|this is|i am|i'm|under)\s+([A-Za-z]+(?:\s+[A-Za-z]+){0,2})",
+        r"\bfor\s+(?!dr\.?\b|doctor\b)([A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,2})",
+        r"\bfor\s+(?!dr\.?\b|doctor\b)([a-z]+(?:\s+[a-z]+){1,2})",
     ]
-    stopwords = {"a", "an", "the", "dental", "dentistry", "dermatology", "pediatrics", "tomorrow", "today", "checkup", "cleaning"}
     for pat in patterns:
-        m = re.search(pat, text, flags=re.IGNORECASE if pat == patterns[1] else 0)
+        flags = 0 if pat == patterns[1] else re.IGNORECASE
+        m = re.search(pat, text, flags=flags)
         if m:
-            candidate = " ".join(w.capitalize() for w in m.group(1).strip().split())
-            words = [w.lower() for w in candidate.split()]
-            if words and not any(w in stopwords for w in words):
-                return candidate
+            raw_words = m.group(1).strip().split()
+            kept: list[str] = []
+            for w in raw_words:
+                if w.lower() in stopwords:
+                    break
+                kept.append(w.capitalize())
+            if kept:
+                return " ".join(kept)
     return None
+
+
+def _extract_bare_name(text: str) -> str | None:
+    """Extract a standalone 1-3 word patient name when Maya just asked for the patient's name."""
+    cleaned = re.sub(r"[^A-Za-z\s]", " ", text).strip()
+    words = [w for w in cleaned.split() if w]
+    if not (1 <= len(words) <= 3):
+        return None
+    if any(ch.isdigit() for ch in text):
+        return None
+    non_name_words = {
+        "yes", "yeah", "yep", "yup", "no", "nope", "nah", "ok", "okay", "sure",
+        "confirm", "cancel", "stop", "wait", "repeat", "book", "slot", "appointment",
+        "today", "tomorrow", "first", "second", "morning", "afternoon",
+        "dentistry", "dental", "dermatology", "pediatrics", "general", "medicine",
+        "doctor", "dr", "patel", "rostova", "chen", "nair", "elena", "marcus", "priya",
+        "hello", "hi", "hey", "thanks", "thank", "you", "please",
+    }
+    if any(w.lower() in non_name_words for w in words):
+        return None
+    return " ".join(w.capitalize() for w in words)
 
 
 def _is_affirmative(text: str) -> bool:
@@ -296,7 +472,8 @@ def process_voice_turn(
         return _finalize_response(state, reply, tool_events, t_start, schedule_changed)
 
     # Extract any entities mentioned in this utterance
-    found_specialty = _extract_specialty(clean_text)
+    found_doctor, found_doc_specialty = _extract_doctor(clean_text)
+    found_specialty = _extract_specialty(clean_text) or found_doc_specialty
     found_date = _extract_date(clean_text)
     found_slot_id = _extract_slot_id(clean_text)
     found_booking_id = _extract_booking_id(clean_text)
@@ -304,12 +481,41 @@ def process_voice_turn(
     found_name = _extract_name(clean_text)
     found_time = _extract_time_preference(clean_text)
 
+    if (
+        state.awaiting_patient_name
+        and not found_name
+        and not found_doctor
+        and not found_specialty
+        and not found_date
+        and not found_slot_id
+        and not found_booking_id
+        and not found_phone
+        and not found_time
+    ):
+        found_name = _extract_bare_name(clean_text)
+
+    if found_doctor:
+        if state.pending_doctor and found_doctor != state.pending_doctor:
+            state.offered_slots = []
+            state.pending_slot = None
+            state.awaiting_booking_confirmation = False
+        state.pending_doctor = found_doctor
     if found_specialty:
+        if state.pending_specialty and found_specialty != state.pending_specialty:
+            state.offered_slots = []
+            state.pending_slot = None
+            state.awaiting_booking_confirmation = False
+            if not found_doctor:
+                state.pending_doctor = None
         state.pending_specialty = found_specialty
     if found_date:
+        if not state.awaiting_booking_confirmation and state.pending_date and found_date != state.pending_date:
+            state.offered_slots = []
+            state.pending_slot = None
         state.pending_date = found_date
     if found_name:
         state.pending_name = found_name
+        state.awaiting_patient_name = False
     if found_phone:
         state.pending_phone = found_phone
 
@@ -387,8 +593,13 @@ def process_voice_turn(
                     booked.model_dump(),
                 )
                 state.awaiting_booking_confirmation = False
+                state.awaiting_patient_name = False
                 state.pending_slot = None
                 state.offered_slots = []
+                state.pending_specialty = None
+                state.pending_doctor = None
+                state.pending_date = None
+                state.pending_reason = None
                 schedule_changed = True
                 reply = (
                     f"Confirmed! Your booking ID is {booked.booking_id} with {booked.doctor_name} "
@@ -460,6 +671,28 @@ def process_voice_turn(
             )
         return _finalize_response(state, reply, tool_events, t_start, schedule_changed)
 
+    # 6b. List all specialties / doctors if caller asks for other specialties or doctors
+    asks_specialties = (
+        not found_specialty
+        and not found_doctor
+        and re.search(
+            r"\b(other specialt(?:y|ies)|what specialt(?:y|ies)|which specialt(?:y|ies)|all specialt(?:y|ies)|available specialt(?:y|ies)|other doctors|what doctors|which doctors|all doctors)\b",
+            lowered,
+        )
+    )
+    if asks_specialties:
+        state.pending_specialty = None
+        state.pending_doctor = None
+        state.pending_slot = None
+        state.offered_slots = []
+        state.awaiting_booking_confirmation = False
+        reply = (
+            "We offer four specialties: General Medicine with Dr. Maya Patel, "
+            "Dentistry with Dr. Elena Rostova, Dermatology with Dr. Marcus Chen, "
+            "and Pediatrics with Dr. Priya Nair. Which specialty or doctor would you like to book?"
+        )
+        return _finalize_response(state, reply, tool_events, t_start, schedule_changed)
+
     # 7. Select a slot from previously offered slots
     if state.offered_slots and not state.pending_slot:
         chosen = None
@@ -475,32 +708,61 @@ def process_voice_turn(
         if chosen is not None:
             state.pending_slot = chosen
 
-    # 8. Check slots if user asks for availability, specialty, or date
+    # 8. Check slots if user asks for availability, doctor, specialty, or date
     wants_slots = any(
         k in lowered
-        for k in ("slot", "available", "availability", "opening", "appointment", "book", "schedule", "dent", "derm", "pediatric", "general", "doctor")
-    ) or found_specialty or found_date
+        for k in (
+            "slot",
+            "available",
+            "availability",
+            "opening",
+            "appointment",
+            "book",
+            "schedule",
+            "dent",
+            "derm",
+            "pediatric",
+            "general",
+            "medicine",
+            "medical",
+            "skin",
+            "rash",
+            "child",
+            "children",
+            "kids",
+            "physician",
+            "doctor",
+        )
+    ) or found_doctor or found_specialty or found_date
 
     if wants_slots and state.pending_slot is None:
         t0 = time.perf_counter()
         slots = db.query_slots(
             specialty=state.pending_specialty,
+            doctor_name=state.pending_doctor,
             date=state.pending_date,
         )
         slot_dicts = [s.model_dump() for s in slots[:5]]
         record_tool(
             "check_available_slots",
-            {"specialty": state.pending_specialty, "date": state.pending_date},
+            {"specialty": state.pending_specialty, "doctor_name": state.pending_doctor, "date": state.pending_date},
             t0,
             True,
             {"count": len(slots), "slots": slot_dicts},
         )
         state.offered_slots = slot_dicts
         if not slots:
-            reply = (
-                f"I don't see open slots for {state.pending_specialty or 'that filter'} "
-                f"on {state.pending_date or 'that day'}. Would you like me to check another day or specialty?"
-            )
+            if not state.pending_name and (found_doctor or state.pending_doctor or "book" in lowered or "appointment" in lowered):
+                state.awaiting_patient_name = True
+                reply = (
+                    f"I don't see open slots for {state.pending_doctor or state.pending_specialty or 'that filter'} "
+                    f"on {state.pending_date or 'that day'}. What is the patient's full name, and would you like me to check another day or doctor?"
+                )
+            else:
+                reply = (
+                    f"I don't see open slots for {state.pending_doctor or state.pending_specialty or 'that filter'} "
+                    f"on {state.pending_date or 'that day'}. Would you like me to check another day or specialty?"
+                )
             return _finalize_response(state, reply, tool_events, t_start, schedule_changed)
 
         if found_time:
@@ -512,7 +774,22 @@ def process_voice_turn(
             first = slot_dicts[0]
             second = slot_dicts[1] if len(slot_dicts) > 1 else None
             date_label = first["date"]
-            if second:
+            asking_for_doctor_booking = bool(found_doctor or state.pending_doctor or "book" in lowered or "appointment" in lowered)
+            if not state.pending_name and asking_for_doctor_booking:
+                state.awaiting_patient_name = True
+                if second:
+                    reply = (
+                        f"I'd be happy to book with {first['doctor_name']} ({first['specialty']}). "
+                        f"What is the patient's full name? Also, {first['doctor_name']} has "
+                        f"{first['start_time']} in {first['id']} and {second['start_time']} in {second['id']} "
+                        f"on {date_label}—which time works best, and what is your phone number?"
+                    )
+                else:
+                    reply = (
+                        f"I found {first['specialty']} with {first['doctor_name']} on {date_label} "
+                        f"at {first['start_time']} in {first['id']}. What is the patient's full name and phone number?"
+                    )
+            elif second:
                 reply = (
                     f"For {first['specialty']} on {date_label}, {first['doctor_name']} has "
                     f"{first['start_time']} in {first['id']} and {second['start_time']} in {second['id']}. "
@@ -525,6 +802,25 @@ def process_voice_turn(
                 )
             return _finalize_response(state, reply, tool_events, t_start, schedule_changed)
 
+    # 8b. Caller provided patient name or phone while slots were already offered
+    if state.offered_slots and state.pending_slot is None and (found_name or found_phone):
+        first = state.offered_slots[0]
+        second = state.offered_slots[1] if len(state.offered_slots) > 1 else None
+        ack = f"Got it, I have {state.pending_name}. " if state.pending_name else "Got it. "
+        need_phone = "" if state.pending_phone else " and your phone number"
+        if second:
+            reply = (
+                f"{ack}{first['doctor_name']} has {first['start_time']} in {first['id']} "
+                f"and {second['start_time']} in {second['id']} on {first['date']}. "
+                f"Which time works best{need_phone}?"
+            )
+        else:
+            reply = (
+                f"{ack}Would you like {first['doctor_name']} on {first['date']} "
+                f"at {first['start_time']} ({first['id']}){need_phone}?"
+            )
+        return _finalize_response(state, reply, tool_events, t_start, schedule_changed)
+
     # 9. If a slot is selected, gather name + phone, then read back & ask "Shall I confirm?"
     if state.pending_slot is not None:
         if any(w in lowered for w in ("cleaning", "checkup", "physical", "rash", "pain", "follow up", "consultation")):
@@ -534,7 +830,8 @@ def process_voice_turn(
 
         missing = []
         if not state.pending_name:
-            missing.append("your full name")
+            state.awaiting_patient_name = True
+            missing.append("the patient's full name")
         if not state.pending_phone:
             missing.append("your phone number")
 
