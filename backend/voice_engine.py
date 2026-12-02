@@ -116,7 +116,7 @@ def _extract_booking_id(text: str) -> str | None:
 
 
 def _extract_slot_id(text: str) -> str | None:
-    match = re.search(r"\bSLOT[\s\-]?(\d{1,4})\b", text, flags=re.IGNORECASE)
+    match = re.search(r"\bSLOT[\s\-]?(\d{1,6})\b", text, flags=re.IGNORECASE)
     if match:
         return f"SLOT-{int(match.group(1)):03d}"
     return None

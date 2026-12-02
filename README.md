@@ -35,7 +35,7 @@ voice-clinic-agent/
 │   ├── metrics_tracker.py  # Per-turn latency aggregator (EOU, STT, LLM TTFT, Tool ms, TTS TTFB)
 │   └── tools.py            # Persistent HTTPX client calling FastAPI tools with timing telemetry
 ├── backend/
-│   ├── db.py               # SQLite schema & seeded clinic doctors/slots/bookings
+│   ├── db.py               # SQLite schema, seeded doctors/bookings, rolling 7-day slot window (past slots hidden)
 │   ├── main.py             # FastAPI clinic REST API, SSE stream, /api/voice/turn, LiveKit token endpoint
 │   ├── models.py           # Pydantic request/response schemas
 │   └── voice_engine.py     # Stateful keyless voice turn processor with read-back verification & edge cases
