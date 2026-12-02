@@ -123,12 +123,14 @@ def get_slots(
     doctor_name: str | None = Query(default=None),
     date: str | None = Query(default=None, description="YYYY-MM-DD, 'today', or 'tomorrow'"),
     include_booked: bool = Query(default=False),
+    include_past: bool = Query(default=False, description="Also return slots whose start time has passed"),
 ) -> list[TimeSlot]:
     return db.query_slots(
         specialty=specialty,
         doctor_name=doctor_name,
         date=date,
         include_booked=include_booked,
+        include_past=include_past,
     )
 
 

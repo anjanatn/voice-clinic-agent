@@ -28,7 +28,7 @@ async def test_clinic_api_client_tool_flow(tmp_path, monkeypatch):
     )
 
     try:
-        slots_res = await client.check_available_slots(specialty="Dermatology", date="today")
+        slots_res = await client.check_available_slots(specialty="Dermatology", date="tomorrow")
         assert slots_res["count"] >= 1
         slot_id = slots_res["slots"][0]["id"]
 

@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Iterator
 
@@ -18,6 +18,10 @@ DOCTORS: list[tuple[str, str, str, str]] = [
     ("DOC-NAIR", "Dr. Priya Nair", "Pediatrics", "Suite 108"),
 ]
 
+# How many days ahead (including today) the schedule is kept filled with slots.
+# Override with CLINIC_SLOT_WINDOW_DAYS (read at call time so .env is honoured).
+SLOT_WINDOW_DAYS = 7
+
 DAILY_TIMES: list[tuple[str, str]] = [
     ("09:00", "09:30"),
     ("10:00", "10:30"),
@@ -26,6 +30,16 @@ DAILY_TIMES: list[tuple[str, str]] = [
     ("15:30", "16:00"),
     ("17:00", "17:30"),
 ]
+
+
+def _now() -> datetime:
+    """Current local time. Tests monkeypatch this to freeze the clock."""
+    return datetime.now()
+
+
+def _now_key(now: datetime | None = None) -> str:
+    """'YYYY-MM-DD HH:MM' for comparing against slot date + start_time."""
+    return (now or _now()).strftime("%Y-%m-%d %H:%M")
 
 
 def get_db_path() -> Path:
@@ -76,6 +90,9 @@ def init_db(db_path: Path | None = None, force_reset: bool = False) -> None:
                 is_booked INTEGER NOT NULL DEFAULT 0
             );
 
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_slots_doctor_date_time
+                ON slots (doctor_id, date, start_time);
+
             CREATE TABLE IF NOT EXISTS appointments (
                 booking_id TEXT PRIMARY KEY,
                 slot_id TEXT NOT NULL UNIQUE REFERENCES slots(id),
@@ -91,7 +108,86 @@ def init_db(db_path: Path | None = None, force_reset: bool = False) -> None:
         existing = conn.execute("SELECT COUNT(*) FROM doctors").fetchone()[0]
         if existing == 0:
             _seed_data(conn)
+        else:
+            ensure_slot_window(conn)
         conn.commit()
+    _window_refreshed_on[str(db_path or get_db_path())] = _now().date()
+
+
+# db path -> the date the rolling window was last topped up for.
+_window_refreshed_on: dict[str, date] = {}
+
+
+def ensure_slot_window(
+    conn: sqlite3.Connection,
+    days: int | None = None,
+    now: datetime | None = None,
+) -> int:
+    """Make sure every doctor has slots from today through the next `days` days.
+
+    Existing slots (and their bookings) are left alone; only missing
+    doctor/date/time combinations are added. Returns how many slots were added.
+    """
+    window = days if days is not None else slot_window_days()
+    today = (now or _now()).date()
+
+    existing = {
+        (row["doctor_id"], row["date"], row["start_time"])
+        for row in conn.execute(
+            "SELECT doctor_id, date, start_time FROM slots WHERE date >= ?",
+            (today.isoformat(),),
+        )
+    }
+    doctor_ids = [row["id"] for row in conn.execute("SELECT id FROM doctors ORDER BY rowid")]
+    counter = _max_slot_number(conn)
+
+    new_rows: list[tuple[str, str, str, str, str]] = []
+    for day_offset in range(window):
+        slot_date = (today + timedelta(days=day_offset)).isoformat()
+        for doc_id in doctor_ids:
+            for start_time, end_time in DAILY_TIMES:
+                if (doc_id, slot_date, start_time) in existing:
+                    continue
+                counter += 1
+                new_rows.append((f"SLOT-{counter:03d}", doc_id, slot_date, start_time, end_time))
+
+    conn.executemany(
+        "INSERT OR IGNORE INTO slots (id, doctor_id, date, start_time, end_time, is_booked) "
+        "VALUES (?, ?, ?, ?, ?, 0)",
+        new_rows,
+    )
+    return len(new_rows)
+
+
+def slot_window_days() -> int:
+    return int(os.getenv("CLINIC_SLOT_WINDOW_DAYS", SLOT_WINDOW_DAYS))
+
+
+def _max_slot_number(conn: sqlite3.Connection) -> int:
+    max_num = 0
+    for row in conn.execute("SELECT id FROM slots"):
+        sid = row["id"]
+        if sid.startswith("SLOT-") and sid[5:].isdigit():
+            max_num = max(max_num, int(sid[5:]))
+    return max_num
+
+
+def refresh_slot_window(db_path: Path | None = None) -> None:
+    """Top up the rolling window once per calendar day for a long-running server."""
+    key = str(db_path or get_db_path())
+    today = _now().date()
+    if _window_refreshed_on.get(key) == today:
+        return
+    with get_connection(db_path) as conn:
+        ensure_slot_window(conn)
+        conn.commit()
+    _window_refreshed_on[key] = today
+
+
+def _check_slot_not_past(conn: sqlite3.Connection, slot_id: str) -> None:
+    row = conn.execute("SELECT date, start_time FROM slots WHERE id = ?", (slot_id,)).fetchone()
+    if row is not None and f"{row['date']} {row['start_time']}" <= _now_key():
+        raise ValueError(f"Slot {slot_id} has already passed.")
 
 
 def _seed_data(conn: sqlite3.Connection) -> None:
@@ -100,29 +196,21 @@ def _seed_data(conn: sqlite3.Connection) -> None:
         DOCTORS,
     )
 
-    today = datetime.now().date()
-    slot_rows: list[tuple[str, str, str, str, str, int]] = []
-    counter = 1
-    for day_offset in range(0, 3):
-        slot_date = (today + timedelta(days=day_offset)).isoformat()
-        for doc_id, _, _, _ in DOCTORS:
-            for start_time, end_time in DAILY_TIMES:
-                slot_id = f"SLOT-{counter:03d}"
-                slot_rows.append((slot_id, doc_id, slot_date, start_time, end_time, 0))
-                counter += 1
+    ensure_slot_window(conn)
 
-    conn.executemany(
-        "INSERT INTO slots (id, doctor_id, date, start_time, end_time, is_booked) VALUES (?, ?, ?, ?, ?, ?)",
-        slot_rows,
-    )
-
-    # Seed two existing appointments so lookup/reschedule/cancel work immediately
-    now_iso = datetime.now().isoformat(timespec="seconds")
+    # Seed two existing appointments so lookup/reschedule/cancel work immediately.
+    # They sit on tomorrow's slots so they are never already in the past.
+    now_iso = _now().isoformat(timespec="seconds")
+    tomorrow = (_now().date() + timedelta(days=1)).isoformat()
     sample_bookings = [
-        ("BK-1042", "SLOT-001", "Alex Rivera", "555-0192", "Annual physical checkup", "confirmed", now_iso),
-        ("BK-1043", "SLOT-008", "Sarah Jenkins", "555-0148", "Dental cleaning & exam", "confirmed", now_iso),
+        ("BK-1042", "DOC-PATEL", "09:00", "Alex Rivera", "555-0192", "Annual physical checkup", "confirmed", now_iso),
+        ("BK-1043", "DOC-ROSTOVA", "10:00", "Sarah Jenkins", "555-0148", "Dental cleaning & exam", "confirmed", now_iso),
     ]
-    for booking_id, slot_id, patient_name, phone, reason, status, created_at in sample_bookings:
+    for booking_id, doc_id, start_time, patient_name, phone, reason, status, created_at in sample_bookings:
+        slot_id = conn.execute(
+            "SELECT id FROM slots WHERE doctor_id = ? AND date = ? AND start_time = ?",
+            (doc_id, tomorrow, start_time),
+        ).fetchone()["id"]
         conn.execute("UPDATE slots SET is_booked = 1 WHERE id = ?", (slot_id,))
         conn.execute(
             """
@@ -137,7 +225,7 @@ def resolve_date_alias(date_str: str | None) -> str | None:
     if not date_str:
         return None
     normalized = date_str.strip().lower()
-    today = datetime.now().date()
+    today = _now().date()
     if normalized == "today":
         return today.isoformat()
     if normalized == "tomorrow":
@@ -156,11 +244,17 @@ def query_slots(
     doctor_name: str | None = None,
     date: str | None = None,
     include_booked: bool = False,
+    include_past: bool = False,
     db_path: Path | None = None,
 ) -> list[TimeSlot]:
+    refresh_slot_window(db_path)
     resolved_date = resolve_date_alias(date)
     clauses: list[str] = []
     params: list[object] = []
+
+    if not include_past:
+        clauses.append("(s.date || ' ' || s.start_time) > ?")
+        params.append(_now_key())
 
     if not include_booked:
         clauses.append("s.is_booked = 0")
@@ -289,6 +383,7 @@ def book_slot(
             raise LookupError(f"Slot {normalized_slot} not found.")
         if slot_row["is_booked"]:
             raise ValueError(f"Slot {normalized_slot} is already booked.")
+        _check_slot_not_past(conn, normalized_slot)
 
         booking_id = _next_booking_id(conn)
         created_at = datetime.now().isoformat(timespec="seconds")
@@ -336,6 +431,7 @@ def reschedule_appointment(
             raise LookupError(f"Slot {normalized_new_slot} not found.")
         if new_slot_row["is_booked"]:
             raise ValueError(f"Slot {normalized_new_slot} is already booked.")
+        _check_slot_not_past(conn, normalized_new_slot)
 
         conn.execute("UPDATE slots SET is_booked = 0 WHERE id = ?", (old_slot_id,))
         conn.execute("UPDATE slots SET is_booked = 1 WHERE id = ?", (normalized_new_slot,))
