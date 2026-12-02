@@ -56,6 +56,17 @@
   let audioCtx = null;
   let vadRafId = null;
   let silenceTimer = null;
+  // Browser-voice turn handling: what Maya is saying right now (to filter her own
+  // voice leaking back into the mic), final speech waiting to be sent as one turn,
+  // and whether a turn request is already in flight.
+  let agentSpokenText = "";
+  let agentSpeechEndedAt = 0;
+  let pendingFinalText = "";
+  let finalFlushTimer = null;
+  let turnInFlight = false;
+  let queuedTurnText = "";
+  const FINAL_MERGE_MS = 650;
+  const ECHO_TAIL_MS = 900;
   let browserMute = false;
 
   function setPill(node, label, ok) {
@@ -327,6 +338,39 @@
     }, 10000);
   }
 
+  function normalizeWords(text) {
+    return (text || "")
+      .toLowerCase()
+      .replace(/[^a-z0-9\s']/g, " ")
+      .split(/\s+/)
+      .filter(Boolean);
+  }
+
+  // True when recognized text is mostly Maya's own words picked up from the speakers.
+  function isLikelyEcho(text) {
+    const speakingNow = "speechSynthesis" in window && window.speechSynthesis.speaking;
+    if (!speakingNow && performance.now() - agentSpeechEndedAt > ECHO_TAIL_MS) return false;
+    const heard = normalizeWords(text);
+    if (!heard.length) return true;
+    const spoken = new Set(normalizeWords(agentSpokenText));
+    if (!spoken.size) return false;
+    const overlap = heard.filter((w) => spoken.has(w)).length;
+    return overlap / heard.length >= 0.6;
+  }
+
+  function flushPendingFinal() {
+    clearTimeout(finalFlushTimer);
+    finalFlushTimer = null;
+    const text = pendingFinalText.trim();
+    pendingFinalText = "";
+    if (!text || !browserVoiceActive) return;
+    if (turnInFlight) {
+      queuedTurnText = `${queuedTurnText} ${text}`.trim();
+      return;
+    }
+    sendBrowserVoiceTurn(text, "speech");
+  }
+
   function interruptSpeech(reason = "Barge-in") {
     if ("speechSynthesis" in window && window.speechSynthesis.speaking) {
       window.speechSynthesis.cancel();
@@ -344,6 +388,7 @@
       window.speechSynthesis.cancel();
       const utter = new SpeechSynthesisUtterance(text);
       utter.rate = 1.04;
+      agentSpokenText = text;
       const t0 = performance.now();
       let started = false;
       utter.onstart = () => {
@@ -352,6 +397,7 @@
         resolve(Math.round(performance.now() - t0));
       };
       utter.onend = () => {
+        agentSpeechEndedAt = performance.now();
         if (browserVoiceActive) {
           setAgentState("listening");
           resetSilenceTimer();
@@ -361,6 +407,7 @@
         if (!started) resolve(0);
       };
       utter.onerror = () => {
+        agentSpeechEndedAt = performance.now();
         if (browserVoiceActive) setAgentState("listening");
         if (!started) resolve(0);
       };
@@ -373,6 +420,26 @@
 
   async function sendBrowserVoiceTurn(transcript, event = "speech") {
     clearTimeout(silenceTimer);
+    if (turnInFlight) {
+      // Never run two turns at once: the second reply would cut off the first and
+      // the server-side dialogue state would see the turns out of order.
+      if (event === "speech") queuedTurnText = `${queuedTurnText} ${transcript}`.trim();
+      return;
+    }
+    turnInFlight = true;
+    try {
+      await runBrowserVoiceTurn(transcript, event);
+    } finally {
+      turnInFlight = false;
+    }
+    if (queuedTurnText && browserVoiceActive) {
+      const next = queuedTurnText;
+      queuedTurnText = "";
+      sendBrowserVoiceTurn(next, "speech");
+    }
+  }
+
+  async function runBrowserVoiceTurn(transcript, event) {
     if (event === "speech" && transcript.trim()) {
       appendTranscript("user", transcript.trim(), true);
     } else if (event === "silence") {
@@ -466,6 +533,10 @@
     if (browserVoiceActive) {
       browserVoiceActive = false;
       clearTimeout(silenceTimer);
+      clearTimeout(finalFlushTimer);
+      finalFlushTimer = null;
+      pendingFinalText = "";
+      queuedTurnText = "";
       if (recognition) {
         try {
           recognition.stop();
@@ -504,11 +575,6 @@
     recognition.interimResults = true;
     recognition.lang = "en-US";
 
-    recognition.onspeechstart = () => {
-      if (!browserMute) {
-        interruptSpeech("Barge-in");
-      }
-    };
 
     recognition.onresult = (event) => {
       if (browserMute) return;
@@ -522,18 +588,33 @@
           interim += res[0].transcript;
         }
       }
-      if (interim.trim()) {
-        interruptSpeech("Barge-in");
-        appendTranscript("user", interim.trim(), false);
+      // Drop Maya's own voice coming back through the mic; only real caller speech
+      // can barge in or become a turn.
+      if (interim.trim() && !isLikelyEcho(interim)) {
+        if (normalizeWords(interim).length >= 2) interruptSpeech("Barge-in");
+        appendTranscript("user", `${pendingFinalText} ${interim}`.trim(), false);
+        clearTimeout(silenceTimer);
+        // Caller is still talking: hold back any final text collected so far.
+        if (finalFlushTimer) {
+          clearTimeout(finalFlushTimer);
+          finalFlushTimer = setTimeout(flushPendingFinal, FINAL_MERGE_MS);
+        }
       }
-      if (finalText.trim()) {
-        sendBrowserVoiceTurn(finalText.trim(), "speech");
+      if (finalText.trim() && !isLikelyEcho(finalText)) {
+        interruptSpeech("Barge-in");
+        // Chrome often splits one sentence into several final results at short
+        // pauses; merge them so the agent sees "book dentistry tomorrow at 10" as one turn.
+        pendingFinalText = `${pendingFinalText} ${finalText.trim()}`.trim();
+        clearTimeout(finalFlushTimer);
+        finalFlushTimer = setTimeout(flushPendingFinal, FINAL_MERGE_MS);
       }
     };
 
     recognition.onerror = (ev) => {
-      if (ev.error === "no-speech" && browserVoiceActive) {
-        sendBrowserVoiceTurn("", "silence");
+      // "no-speech" fires after a few seconds of quiet, often while Maya is still
+      // talking; the 10 s silence timer already handles real silence, so ignore it.
+      if (ev.error !== "no-speech" && ev.error !== "aborted") {
+        appendSystemNote(`Speech recognition error: ${ev.error}`);
       }
     };
 
